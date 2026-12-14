@@ -1,0 +1,29 @@
+@{
+    RootModule           = 'PowerProc.psm1'
+    ModuleVersion        = '0.1.0'
+    GUID                 = 'c69ec25a-f48f-4f19-8bb7-9e5f4df8b631'
+    Author               = 'n0troot'
+    Copyright            = '(c) n0troot. All rights reserved.'
+    Description          = 'Deep process inspection and live activity tracing for the PowerShell console: rich process, thread, module, handle, memory, token, network and service inspection, live ETW activity tracing (file, registry, network, DNS, process, image), and a full-screen live task manager.'
+    PowerShellVersion    = '7.4'
+    CompatiblePSEditions = @('Core')
+    FormatsToProcess     = @('PowerProc.Format.ps1xml')
+    FunctionsToExport    = @(
+        'Show-PowerProc'
+        'Get-PpProcess', 'Get-PpProcessTree', 'Get-PpThread', 'Get-PpModule', 'Get-PpHandle', 'Find-PpHandle'
+        'Get-PpMemoryRegion', 'Get-PpToken', 'Get-PpConnection', 'Get-PpService', 'Get-PpSystem'
+        'Stop-PpProcess', 'Suspend-PpProcess', 'Resume-PpProcess', 'Set-PpProcessPriority', 'Set-PpProcessAffinity'
+        'Watch-PpActivity', 'Trace-PpCommand'
+        'Get-PpTraceSession', 'Clear-PpTraceSession', 'Get-PpEtwProvider', 'Watch-PpEtwEvent'
+    )
+    CmdletsToExport      = @()
+    VariablesToExport    = @()
+    AliasesToExport      = @('pp', 'ppps', 'pptree', 'ppwatch')
+    PrivateData          = @{
+        PSData = @{
+            Tags       = @('Process', 'SystemInformer', 'Tracing', 'ETW', 'TaskManager', 'TUI', 'Windows')
+            ProjectUri   = 'https://github.com/n0troot/PowerProc'
+            ReleaseNotes = 'Initial release: process inspection, live ETW activity tracing, Trace-PpCommand, live task manager (pp).'
+        }
+    }
+}

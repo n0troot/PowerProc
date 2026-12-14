@@ -1,0 +1,6 @@
+module/PowerProc/bin/
+src/**/obj/
+src/**/bin/
+*.user
+.remember/
+out/

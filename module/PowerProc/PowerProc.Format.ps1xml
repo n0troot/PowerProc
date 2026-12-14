@@ -1,0 +1,492 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <ViewDefinitions>
+
+    <View>
+      <Name>PowerProc.ProcessInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ProcessInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Name</Label><Width>26</Width></TableColumnHeader>
+          <TableColumnHeader><Label>CPU%</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Private(MB)</Label><Width>11</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>WS(MB)</Label><Width>9</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Thr</Label><Width>5</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Handles</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>User</Label><Width>20</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Description</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Id</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $n = $_.Name
+              if ($_.IsSuspended) { "$($PSStyle.Foreground.BrightBlack)$n (suspended)$($PSStyle.Reset)" }
+              elseif ($_.IsService) { "$($PSStyle.Foreground.FromRgb(0xf5a9d0))$n$($PSStyle.Reset)" }
+              elseif ($_.IsElevated) { "$($PSStyle.Foreground.FromRgb(0xe0af68))$n$($PSStyle.Reset)" }
+              else { $n }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $c = $_.CpuPercent
+              if ($c -lt 0.01) { '' }
+              elseif ($c -ge 25) { "$($PSStyle.Foreground.BrightRed){0:0.0}$($PSStyle.Reset)" -f $c }
+              elseif ($c -ge 5) { "$($PSStyle.Foreground.Yellow){0:0.0}$($PSStyle.Reset)" -f $c }
+              else { '{0:0.00}' -f $c }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N1}' -f ($_.PrivateBytes / 1MB)</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N1}' -f ($_.WorkingSet / 1MB)</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>ThreadCount</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N0}' -f $_.HandleCount</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.UserName) { ($_.UserName -split '\\')[-1] }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Description) { $_.Description } elseif ($_.IsService) { $_.Services -join ', ' }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ProcessTreeNode</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ProcessTreeNode</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Process</Label><Width>48</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>CPU%</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Private(MB)</Label><Width>11</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>User</Label><Width>18</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Description</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><ScriptBlock>
+              $p = $_.Process
+              $name = if ($p.IsService) { "$($PSStyle.Foreground.FromRgb(0xf5a9d0))$($p.Name)$($PSStyle.Reset)" } elseif ($p.IsSuspended) { "$($PSStyle.Foreground.BrightBlack)$($p.Name)$($PSStyle.Reset)" } else { $p.Name }
+              "$($PSStyle.Foreground.BrightBlack)$($_.Prefix)$($PSStyle.Reset)$name"
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>$_.Process.Id</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Process.CpuPercent -ge 0.01) { '{0:0.00}' -f $_.Process.CpuPercent }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N1}' -f ($_.Process.PrivateBytes / 1MB)</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Process.UserName) { ($_.Process.UserName -split '\\')[-1] }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Process.Description) { $_.Process.Description } elseif ($_.Process.IsService) { $_.Process.Services -join ', ' }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ThreadInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ThreadInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>TID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>CPU%</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>State</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Pri</Label><Width>4</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>CPU time</Label><Width>12</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Start address</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Id</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.CpuPercent -ge 0.01) { '{0:0.00}' -f $_.CpuPercent }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>StateText</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Priority</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>$_.TotalTime.ToString('h\:mm\:ss\.ff')</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.StartSymbol) { $_.StartSymbol } else { '0x{0:x}' -f $_.Win32StartAddress }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ModuleInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ModuleInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>30</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Base</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Size(KB)</Label><Width>9</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Signed</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Path</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>BaseAddressHex</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N0}' -f ($_.Size / 1KB)</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $s = $_.PSObject.Properties['Signature']
+              if ($s) { if ($s.Value -eq 'Valid') { "$($PSStyle.Foreground.Green)Valid$($PSStyle.Reset)" } else { "$($PSStyle.Foreground.BrightRed)$($s.Value)$($PSStyle.Reset)" } }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Path</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.HandleInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.HandleInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Handle</Label><Width>14</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Type</Label><Width>14</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Name</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>HandleHex</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $color = switch ($_.Type) { 'File' { $PSStyle.Foreground.Cyan } 'Key' { $PSStyle.Foreground.Magenta } 'Process' { $PSStyle.Foreground.Yellow } 'DLL' { $PSStyle.Foreground.Blue } default { '' } }
+              "$color$($_.Type)$($PSStyle.Reset)"
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.MemoryRegion</Name>
+      <ViewSelectedBy><TypeName>PowerProc.MemoryRegion</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Base</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Size(KB)</Label><Width>10</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Type</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Protect</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>State</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Mapped file</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>BaseAddressHex</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>'{0:N0}' -f ($_.Size / 1KB)</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Type</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              if ($_.Protection -like 'RWX*' -or ($_.Type -eq 'Private' -and $_.IsExecutable)) { "$($PSStyle.Foreground.BrightRed)$($_.Protection)$($PSStyle.Reset)" }
+              elseif ($_.IsExecutable) { "$($PSStyle.Foreground.Yellow)$($_.Protection)$($PSStyle.Reset)" }
+              else { $_.Protection }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>State</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>MappedFile</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ConnectionInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ConnectionInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Proto</Label><Width>6</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Local</Label><Width>28</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Remote</Label><Width>46</Width></TableColumnHeader>
+          <TableColumnHeader><Label>State</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Local</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              if (-not $_.RemoteAddress) { '' }
+              elseif ($_.RemoteHost) { "$($PSStyle.Foreground.Cyan)$($_.RemoteHost)$($PSStyle.Reset):$($_.RemotePort)" }
+              else { $_.Remote }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              switch ($_.State) { 'Established' { "$($PSStyle.Foreground.Green)Established$($PSStyle.Reset)" } 'Listen' { "$($PSStyle.Foreground.Blue)Listen$($PSStyle.Reset)" } default { $_ } }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ServiceInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ServiceInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>28</Width></TableColumnHeader>
+          <TableColumnHeader><Label>State</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Start</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>DisplayName</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              switch ($_.State) { 'Running' { "$($PSStyle.Foreground.Green)Running$($PSStyle.Reset)" } 'Stopped' { "$($PSStyle.Foreground.BrightBlack)Stopped$($PSStyle.Reset)" } default { "$($PSStyle.Foreground.Yellow)$_$($PSStyle.Reset)" } }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>StartType</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.ProcessId) { $_.ProcessId }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>DisplayName</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.SystemStats</Name>
+      <ViewSelectedBy><TypeName>PowerProc.SystemStats</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Computer</Label><PropertyName>ComputerName</PropertyName></ListItem>
+              <ListItem><Label>OS</Label><PropertyName>OSVersion</PropertyName></ListItem>
+              <ListItem><Label>CPU</Label><ScriptBlock>"$($_.CpuName) · $($_.LogicalProcessors) logical processors"</ScriptBlock></ListItem>
+              <ListItem><Label>CPU usage</Label><ScriptBlock>'{0:0.0}%  (kernel {1:0.0}%)' -f $_.CpuPercent, $_.KernelCpuPercent</ScriptBlock></ListItem>
+              <ListItem><Label>Per core</Label><ScriptBlock>($_.CoreCpuPercent | ForEach-Object { '{0:0}' -f $_ }) -join ' '</ScriptBlock></ListItem>
+              <ListItem><Label>Memory</Label><ScriptBlock>'{0:N2} / {1:N2} GB ({2:0.0}%)' -f ($_.UsedMemory / 1GB), ($_.TotalMemory / 1GB), $_.MemoryPercent</ScriptBlock></ListItem>
+              <ListItem><Label>Commit</Label><ScriptBlock>'{0:N2} / {1:N2} GB (peak {2:N2} GB)' -f ($_.CommitTotal / 1GB), ($_.CommitLimit / 1GB), ($_.CommitPeak / 1GB)</ScriptBlock></ListItem>
+              <ListItem><Label>Cache / pools</Label><ScriptBlock>'cache {0:N2} GB · paged {1:N0} MB · nonpaged {2:N0} MB' -f ($_.SystemCache / 1GB), ($_.KernelPaged / 1MB), ($_.KernelNonPaged / 1MB)</ScriptBlock></ListItem>
+              <ListItem><Label>I/O</Label><ScriptBlock>'read {0:N1} MB/s · write {1:N1} MB/s · other {2:N1} MB/s' -f ($_.IoReadBytesPerSec / 1MB), ($_.IoWriteBytesPerSec / 1MB), ($_.IoOtherBytesPerSec / 1MB)</ScriptBlock></ListItem>
+              <ListItem><Label>Network</Label><ScriptBlock>'down {0:N1} KB/s · up {1:N1} KB/s' -f ($_.NetReceiveBytesPerSec / 1KB), ($_.NetSendBytesPerSec / 1KB)</ScriptBlock></ListItem>
+              <ListItem><Label>Objects</Label><ScriptBlock>'{0:N0} processes · {1:N0} threads · {2:N0} handles' -f $_.ProcessCount, $_.ThreadCount, $_.HandleCount</ScriptBlock></ListItem>
+              <ListItem><Label>Uptime</Label><ScriptBlock>'{0}d {1:hh\:mm\:ss} (boot {2:yyyy-MM-dd HH:mm})' -f $_.Uptime.Days, $_.Uptime, $_.BootTime</ScriptBlock></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.ActivityEvent</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.ActivityEvent</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Time</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label><Width>18</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Operation</Label><Width>24</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Path</Label><Width>56</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Result</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Detail</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><ScriptBlock>$_.TimeStamp.ToString('HH:mm:ss.fff')</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $c = switch ($_.Category) {
+                'File' { $PSStyle.Foreground.Cyan } 'Registry' { $PSStyle.Foreground.Magenta } 'Network' { $PSStyle.Foreground.Green }
+                'Process' { $PSStyle.Foreground.Yellow } 'Image' { $PSStyle.Foreground.Blue } 'Dns' { $PSStyle.Foreground.FromRgb(0xff9e64) } default { '' } }
+              "$c$($_.Operation)$($PSStyle.Reset)"
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              $p = $_.Path
+              if ($p -and $p.Length -gt 56) { '…' + $p.Substring($p.Length - 55) } else { $p }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.IsFailure) { "$($PSStyle.Foreground.BrightRed)$($_.Result)$($PSStyle.Reset)" } else { $_.Result }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Detail</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.ActivityEvent.List</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.ActivityEvent</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Time</Label><ScriptBlock>$_.TimeStamp.ToString('yyyy-MM-dd HH:mm:ss.fffffff')</ScriptBlock></ListItem>
+              <ListItem><Label>Process</Label><ScriptBlock>"$($_.ProcessName) ($($_.ProcessId)) thread $($_.ThreadId)"</ScriptBlock></ListItem>
+              <ListItem><Label>Image</Label><PropertyName>ProcessPath</PropertyName></ListItem>
+              <ListItem><PropertyName>Category</PropertyName></ListItem>
+              <ListItem><PropertyName>Operation</PropertyName></ListItem>
+              <ListItem><PropertyName>Path</PropertyName></ListItem>
+              <ListItem><PropertyName>Result</PropertyName></ListItem>
+              <ListItem><PropertyName>Detail</PropertyName></ListItem>
+              <ListItem><Label>Duration</Label><ScriptBlock>if ($_.Duration) { '{0:0.0000} ms' -f $_.Duration.TotalMilliseconds }</ScriptBlock></ListItem>
+              <ListItem><PropertyName>CommandLine</PropertyName></ListItem>
+              <ListItem><Label>Raw</Label><ScriptBlock>"$($_.RawEventName): " + (($_.RawProperties | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ')</ScriptBlock></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.TraceSessionInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.TraceSessionInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>60</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Mode</Label><Width>8</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Buffers</Label><Width>8</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>BufKB</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Lost</Label><Width>8</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Log file</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><ScriptBlock>if ($_.IsPowerProc) { "$($PSStyle.Foreground.Cyan)$($_.Name)$($PSStyle.Reset)" } else { $_.Name }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Mode</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Buffers</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>BufferSizeKB</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>EventsLost</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>LogFile</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.EtwEvent</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.EtwEvent</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Time</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Process</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Provider</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Id</Label><Width>5</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Event</Label><Width>22</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Data</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><ScriptBlock>$_.TimeStamp.ToString('HH:mm:ss.fff')</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessName</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.ProviderName) { $_.ProviderName -replace '^Microsoft-Windows-', '' } else { $_.ProviderId }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>EventId</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>(@($_.EventName, $_.TaskName, $_.OpcodeName) | Where-Object { $_ }) -join '/'</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>PropertiesText</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.EtwProviderInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.EtwProviderInfo</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>70</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Id</Label><Width>38</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Schema</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Id</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>SchemaSource</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.TokenInfo</Name>
+      <ViewSelectedBy><TypeName>PowerProc.TokenInfo</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><Label>Process</Label><ScriptBlock>"$($_.ProcessName) ($($_.ProcessId))"</ScriptBlock></ListItem>
+              <ListItem><Label>User</Label><ScriptBlock>"$($_.UserName)  $($_.UserSid)"</ScriptBlock></ListItem>
+              <ListItem><Label>Integrity</Label><PropertyName>IntegrityLevel</PropertyName></ListItem>
+              <ListItem><Label>Elevation</Label><ScriptBlock>"$(if ($_.IsElevated) { 'Elevated' } else { 'Not elevated' }) ($($_.ElevationType) token)"</ScriptBlock></ListItem>
+              <ListItem><Label>Enabled privileges</Label><ScriptBlock>($_.Privileges | Where-Object Enabled | ForEach-Object Name) -join ', '</ScriptBlock></ListItem>
+              <ListItem><Label>Other privileges</Label><ScriptBlock>($_.Privileges | Where-Object { -not $_.Enabled } | ForEach-Object Name) -join ', '</ScriptBlock></ListItem>
+              <ListItem><Label>Groups</Label><ScriptBlock>($_.Groups | Where-Object Enabled | ForEach-Object Name) -join ', '</ScriptBlock></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.ActionResult</Name>
+      <ViewSelectedBy><TypeName>PowerProc.ActionResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Action</Label><Width>12</Width></TableColumnHeader>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Name</Label><Width>24</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Result</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Action</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Success) { "$($PSStyle.Foreground.Green)$($_.Message)$($PSStyle.Reset)" } else { "$($PSStyle.Foreground.BrightRed)$($_.Message)$($PSStyle.Reset)" }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.TraceSummary</Name>
+      <ViewSelectedBy><TypeName>PowerProc.TraceSummary</TypeName></ViewSelectedBy>
+      <ListControl>
+        <ListEntries>
+          <ListEntry>
+            <ListItems>
+              <ListItem><PropertyName>Command</PropertyName></ListItem>
+              <ListItem><Label>Result</Label><ScriptBlock>"exit code $($_.ExitCode) after $([math]::Round($_.Duration.TotalSeconds, 2)) s · $($_.EventCount) events · $($_.Failures) failed operations"</ScriptBlock></ListItem>
+              <ListItem><Label>Processes</Label><ScriptBlock>$_.Processes -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Files created</Label><ScriptBlock>$_.FilesCreated -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Files written</Label><ScriptBlock>$_.FilesWritten -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Files deleted</Label><ScriptBlock>$_.FilesDeleted -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Files renamed</Label><ScriptBlock>$_.FilesRenamed -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Files read</Label><ScriptBlock>"$($_.FilesRead) distinct files"</ScriptBlock></ListItem>
+              <ListItem><Label>Registry written</Label><ScriptBlock>$_.RegistryWritten -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Registry created</Label><ScriptBlock>$_.RegistryCreated -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Registry deleted</Label><ScriptBlock>$_.RegistryDeleted -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>Connections</Label><ScriptBlock>$_.Connections -join "`n"</ScriptBlock></ListItem>
+              <ListItem><Label>DNS queries</Label><ScriptBlock>$_.DnsQueries -join "`n"</ScriptBlock></ListItem>
+            </ListItems>
+          </ListEntry>
+        </ListEntries>
+      </ListControl>
+    </View>
+
+  </ViewDefinitions>
+</Configuration>
