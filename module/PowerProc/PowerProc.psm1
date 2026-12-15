@@ -621,6 +621,105 @@ function Stop-PpProcess {
 
 <#
 .SYNOPSIS
+    Finds processes by regex and kills the one you pick (alias pk).
+.DESCRIPTION
+    The pattern is a case-insensitive regex searched anywhere in the process name, so "edge" finds
+    msedge.exe and msedgewebview2.exe. Matches that run under another match are folded into it, because
+    killing a tree takes them too.
+
+    One match: asks y/N, then kills it and its children. Several: opens a small picker below the prompt
+    (Up/Down to move, Enter to kill, Space to mark several, a to mark all, t to toggle killing the
+    whole tree or just the process, Esc to cancel).
+
+    Critical Windows processes, security products and anything hosting this PowerShell session are
+    shown as protected and can't be chosen.
+.PARAMETER Pattern
+    Regex matched against process names (case-insensitive). Text that isn't a valid regex is matched literally.
+.PARAMETER MatchCommandLine
+    Also match the pattern against each process's command line.
+.PARAMETER All
+    Kill every match without the picker (asks y/N once unless -Force).
+.PARAMETER NoTree
+    Kill only the chosen process, not its descendants.
+.PARAMETER Force
+    Skip the y/N question.
+.EXAMPLE
+    pk edge
+.EXAMPLE
+    pk '^node' -All -Force
+.EXAMPLE
+    pk 'vite|webpack' -MatchCommandLine
+#>
+function Stop-PpProcessMatch {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    [OutputType([PowerProc.ActionResult])]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [string] $Pattern,
+        [switch] $MatchCommandLine,
+        [switch] $All,
+        [switch] $NoTree,
+        [switch] $Force,
+        [switch] $PassThru
+    )
+    $opts = [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant'
+    $regex = try { [regex]::new($Pattern, $opts) }
+             catch { Write-Verbose "'$Pattern' is not a valid regex; matching it literally."; [regex]::new([regex]::Escape($Pattern), $opts) }
+
+    $null = Update-PpSnapshot 250
+    $found = @([PowerProc.Tui.KillPicker]::FindCandidates($script:Provider, $regex, [bool]$MatchCommandLine))
+    $killable = @($found | Where-Object CanKill)
+    if ($found.Count -eq 0) {
+        Write-Error -Message "No process matches /$Pattern/." -Category ObjectNotFound -TargetObject $Pattern
+        return
+    }
+    if ($killable.Count -eq 0) {
+        foreach ($c in $found) { Write-Error -Message "Refusing to kill $($c.Name) ($($c.Id)): $($c.BlockReason)." -Category PermissionDenied -TargetObject $c }
+        return
+    }
+
+    $interactive = -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+    $tree = -not $NoTree
+    if ($WhatIfPreference -or $All -or $killable.Count -eq 1) {
+        $targets = $killable
+        if (-not ($Force -or $WhatIfPreference)) {
+            if (-not $interactive) { throw "Refusing to kill without confirmation in a non-interactive session; add -Force." }
+            if ($killable.Count -eq 1) {
+                if (-not [PowerProc.Tui.KillPicker]::Confirm($killable[0], $tree)) { return }
+            }
+            else {
+                $list = ($killable | ForEach-Object { $_.ToString() }) -join ', '
+                if (-not $PSCmdlet.ShouldContinue("Kill $($killable.Count) process trees: $list", 'Kill all matches')) { return }
+            }
+        }
+    }
+    else {
+        if (-not $interactive) {
+            throw "/$Pattern/ matches $($killable.Count) processes ($(($killable | ForEach-Object { $_.ToString() }) -join ', ')). Use a more specific pattern, or -All."
+        }
+        $pick = [PowerProc.Tui.KillPicker]::Pick([PowerProc.Tui.KillCandidate[]]$found, $Pattern)
+        if (-not $pick) { return }
+        $targets = $pick.Targets
+        $tree = $pick.Tree -and -not $NoTree
+    }
+
+    foreach ($c in $targets) {
+        $what = if ($tree -and $c.ChildCount) { "$($c.Name) ($($c.Id)) and $($c.ChildCount) child process(es)" } else { "$($c.Name) ($($c.Id))" }
+        if (-not $PSCmdlet.ShouldProcess($what, $(if ($tree) { 'Kill process tree' } else { 'Kill process' }))) { continue }
+        $results = if ($tree) { @([PowerProc.ProcessActions]::TerminateTree($c.Id, $c.StartTime)) }
+                   else { @([PowerProc.ProcessActions]::Terminate($c.Id, $c.StartTime, 1)) }
+        $failed = @($results | Where-Object { -not $_.Success })
+        if ($failed.Count -eq 0) {
+            $extra = if ($results.Count -gt 1) { " + $($results.Count - 1) child process$(if ($results.Count -gt 2) { 'es' })" } else { '' }
+            Write-Host "$($PSStyle.Foreground.Green)✓$($PSStyle.Reset) killed $($PSStyle.Bold)$($c.Name)$($PSStyle.Reset) ($($c.Id))$extra"
+        }
+        foreach ($r in $failed) { Write-PpActionResult $r }
+        if ($PassThru) { $results }
+    }
+}
+
+<#
+.SYNOPSIS
     Suspends (freezes) all threads of a process. Undo with Resume-PpProcess.
 .EXAMPLE
     Suspend-PpProcess -Name Teams
@@ -1097,12 +1196,14 @@ Set-Alias -Name pp -Value Show-PowerProc
 Set-Alias -Name ppps -Value Get-PpProcess
 Set-Alias -Name pptree -Value Get-PpProcessTree
 Set-Alias -Name ppwatch -Value Watch-PpActivity
+Set-Alias -Name pk -Value Stop-PpProcessMatch
+Set-Alias -Name Process-Kill -Value Stop-PpProcessMatch
 
 Export-ModuleMember -Function @(
     'Show-PowerProc'
     'Get-PpProcess', 'Get-PpProcessTree', 'Get-PpThread', 'Get-PpModule', 'Get-PpHandle', 'Find-PpHandle'
     'Get-PpMemoryRegion', 'Get-PpToken', 'Get-PpConnection', 'Get-PpService', 'Get-PpSystem'
-    'Stop-PpProcess', 'Suspend-PpProcess', 'Resume-PpProcess', 'Set-PpProcessPriority', 'Set-PpProcessAffinity'
+    'Stop-PpProcess', 'Stop-PpProcessMatch', 'Suspend-PpProcess', 'Resume-PpProcess', 'Set-PpProcessPriority', 'Set-PpProcessAffinity'
     'Watch-PpActivity', 'Trace-PpCommand'
     'Get-PpTraceSession', 'Clear-PpTraceSession', 'Get-PpEtwProvider', 'Watch-PpEtwEvent'
-) -Alias 'pp', 'ppps', 'pptree', 'ppwatch'
+) -Alias 'pp', 'ppps', 'pptree', 'ppwatch', 'pk', 'Process-Kill'

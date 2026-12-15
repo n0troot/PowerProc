@@ -13,6 +13,7 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
   - each event has an operation, path, NT status result, detail and duration
   - plus `Trace-PpCommand { … }` to see what a command touched
 - **A full-screen live task manager** (`pp`): a process tree, services, network, a live activity view and system graphs, all keyboard-driven.
+- **Kill by pattern** (`pk edge`): a regex search with a small inline picker to choose what to kill, tree and all.
 
 ![pp: process tree](docs/screenshots/processes.png)
 
@@ -56,7 +57,7 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 | **Network** | TCP/UDP endpoints with owning process; remote host names from observed DNS answers or reverse lookup |
 | **Services** | State, start type, account, binary path and host process |
 | **System** | Total and per-core CPU, memory, commit, cache and pools, I/O and network throughput, history graphs |
-| **Actions** | Kill (and kill tree), suspend and resume, priority, affinity, guarded against hurting Windows |
+| **Actions** | Kill (and kill tree), suspend and resume, priority, affinity, guarded against hurting Windows; `pk` finds processes by regex and lets you pick what to kill |
 | **Activity tracing** | File, registry, network, DNS, process and image events with results, durations, command lines and child-process following |
 | **Command tracing** | Run anything and get a summary of the files, registry keys, processes, connections and DNS names it touched |
 | **Generic ETW** | Decode events from any manifest, MOF or TraceLogging provider; list providers and running trace sessions |
@@ -77,7 +78,7 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/n0troot/PowerProc/main/install.ps1)))
 ```
 
-This downloads the latest release and installs it into your PowerShell module path, versioned as `PowerProc\<version>`. Commands and aliases (`pp`, `ppps`, `pptree`, `ppwatch`) then **auto-load in every session**, with no `Import-Module` and no profile edits.
+This downloads the latest release and installs it into your PowerShell module path, versioned as `PowerProc\<version>`. Commands and aliases (`pp`, `pk`, `ppps`, `pptree`, `ppwatch`) then **auto-load in every session**, with no `Import-Module` and no profile edits.
 
 To install for all users (into `$env:ProgramFiles\PowerShell\Modules`), run it from an elevated shell:
 
@@ -125,6 +126,7 @@ Install-PSResource PowerProc      # or: Install-Module PowerProc -Scope CurrentU
 pp                                          # the live task manager (F1 shows every key)
 pp -View Activity                           # straight into live activity (admin)
 pp -Id 1234                                 # straight into one process's details
+pk edge                                     # find msedge.exe & co. by regex, pick one, kill its tree
 
 Get-PpProcess | Sort-Object CpuPercent -Descending | Select-Object -First 10
 Get-PpProcessTree -Id $PID                    # this shell and everything it started
@@ -225,6 +227,7 @@ All commands have comment-based help with examples: `Get-Help <command> -Example
 | `Get-PpService` | | Services with host processes |
 | `Get-PpSystem` | | System-wide counters |
 | `Stop-PpProcess` | | Kill (optionally the tree) |
+| `Stop-PpProcessMatch` | `pk`, `Process-Kill` | Find by regex, pick from an inline list, kill the tree |
 | `Suspend-PpProcess` / `Resume-PpProcess` | | Freeze/thaw |
 | `Set-PpProcessPriority` / `Set-PpProcessAffinity` | | Priority class, CPU affinity |
 | `Watch-PpActivity` | `ppwatch` | Live activity event stream (admin) |
@@ -315,6 +318,40 @@ Set-PpProcessPriority -Name ffmpeg -Priority BelowNormal
 Set-PpProcessAffinity -Name 7z -Processor 0, 1, 2, 3
 Get-PpProcess -Suspended | Resume-PpProcess
 ```
+
+#### Kill by pattern: `pk`
+
+```powershell
+Stop-PpProcessMatch [-Pattern] <regex> [-MatchCommandLine] [-All] [-NoTree] [-Force] [-PassThru] [-WhatIf]
+# aliases: pk, Process-Kill
+```
+
+`pk edge` searches process names with a case-insensitive regex, so it finds `msedge.exe`, `msedgewebview2.exe` and anything else with "edge" in its name. A match running under another match is folded into it, because killing the parent's tree takes it too; the `+N` column shows how many child processes go with each one.
+
+- **One match:** shows what will die (name, PID, child count, memory, command line) and asks `[y/N]`.
+- **Several matches:** opens a small picker right below the prompt. It's drawn in place, without the alternate screen, and is erased when you're done.
+
+![pk: inline picker](docs/screenshots/pk.png)
+
+| Key | Action |
+|---|---|
+| `↑` `↓` (or `k` `j`), `PgUp` `PgDn`, `Home` `End` | Move |
+| `Enter` | Kill the highlighted entry, or every marked one, with their trees |
+| `Space` | Mark or unmark, to kill several at once |
+| `a` | Mark all or none |
+| `t` | Toggle between killing the whole tree (default) and just the process |
+| `Esc`, `q`, `Ctrl+C` | Cancel |
+
+Protected processes and anything hosting the current shell (`pk pwsh` won't let you kill your own session or its terminal) are listed greyed out with the reason, and can't be chosen.
+
+```powershell
+pk edge                              # pick from msedge.exe, msedgewebview2.exe, ...
+pk '^node\.exe$' -All -Force         # every node.exe tree, no questions
+pk 'vite|webpack' -MatchCommandLine  # match dev servers by their command line
+pk chrome -WhatIf                    # show what would be killed
+```
+
+Text that isn't a valid regex (`pk c++`) is matched literally. In a non-interactive session `pk` won't prompt: it needs `-Force` for one match, and `-All -Force` for several.
 
 ### Activity tracing
 
@@ -434,9 +471,9 @@ The design rule is that nothing here can break the computer it runs on. These ru
   - smss, csrss, wininit, winlogon, services, lsass and LsaIso, when they run from the Windows directory
   - any process Windows has marked critical, because terminating one bugchecks the machine
 - **Security software and credential stores are never touched or inspected.** This covers lsass, LsaIso, csrss and Defender/MDE processes. Their modules, memory and handle names are never read, so nothing looks like credential theft to endpoint protection. The engine never enables SeDebugPrivilege. In elevated sessions, .NET's own `Process` class (behind `Get-Process`) may enable it anyway; the guard doesn't rely on privileges.
-- **Confirmation first.** Kill and suspend ask (`ConfirmImpact = High`), in the UI too. `-WhatIf` is supported, and `Realtime` priority needs `-Force`.
+- **Confirmation first.** Kill and suspend ask (`ConfirmImpact = High`), in the UI too; `pk` asks `[y/N]` or makes you pick. `-WhatIf` is supported, and `Realtime` priority needs `-Force`.
 - **No PID-reuse accidents.** The start time is verified before acting.
-- **No self-freeze.** Suspending the current shell or a process hosting it, such as its terminal, is refused.
+- **No self-freeze.** Suspending the current shell or a process hosting it, such as its terminal, is refused, and `pk` never offers them for killing.
 - **Tree kills are all-or-nothing.** One protected member blocks the whole tree.
 - **ETW sessions are always cleaned up.** Windows allows only 64 trace sessions, and a leaked one survives its process, so:
   - sessions are named `PowerProc-<pid>-<n>`

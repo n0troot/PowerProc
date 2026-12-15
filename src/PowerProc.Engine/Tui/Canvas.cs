@@ -237,6 +237,24 @@ namespace PowerProc.Tui
             output.Flush();
         }
 
+        /// <summary>Appends one row as styled text without cursor positioning, for drawing inline on the normal screen.</summary>
+        internal void AppendRowAnsi(StringBuilder sb, int y)
+        {
+            Style? current = null;
+            for (int x = 0; x < Width; x++)
+            {
+                var c = _cells[y * Width + x];
+                if (c.Ch == '\0') continue;
+                if (current == null || !current.Value.Equals(c.Style))
+                {
+                    AppendStyle(sb, c.Style);
+                    current = c.Style;
+                }
+                sb.Append(c.Ch);
+            }
+            sb.Append("\x1b[0m");
+        }
+
         private static void AppendStyle(StringBuilder sb, Style s)
         {
             sb.Append("\x1b[0");

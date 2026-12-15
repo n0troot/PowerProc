@@ -155,7 +155,7 @@ namespace PowerProc.Tui
             }
         }
 
-        private static ConsoleKeyInfo ParseKey(string k)
+        internal static ConsoleKeyInfo ParseKey(string k)
         {
             ConsoleKey Key(string n) => (ConsoleKey)Enum.Parse(typeof(ConsoleKey), n, true);
             switch (k.ToLowerInvariant())

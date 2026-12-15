@@ -23,9 +23,11 @@ BeforeAll {
 
 Describe 'Module' {
     It 'exports all commands and aliases' {
-        (Get-Command -Module PowerProc -CommandType Function).Count | Should -Be 23
+        (Get-Command -Module PowerProc -CommandType Function).Count | Should -Be 24
         (Get-Alias pp).Definition | Should -Be 'Show-PowerProc'
         (Get-Alias ppwatch).Definition | Should -Be 'Watch-PpActivity'
+        (Get-Alias pk).Definition | Should -Be 'Stop-PpProcessMatch'
+        (Get-Alias Process-Kill).Definition | Should -Be 'Stop-PpProcessMatch'
     }
     It 'has help for every command' {
         foreach ($c in Get-Command -Module PowerProc -CommandType Function) {
@@ -201,6 +203,83 @@ Describe 'Process actions (on throwaway processes only)' {
             $p.HasExited | Should -BeFalse
         }
         finally { $p.Kill() }
+    }
+}
+
+Describe 'Kill by pattern (pk)' {
+    BeforeAll {
+        # Each throwaway cmd.exe carries a unique marker in its command line, so only these can ever match.
+        $script:marker = "pkmarker$([guid]::NewGuid().ToString('n').Substring(0, 12))"
+        function Start-Marked([string] $Tag) {
+            Start-Process cmd -ArgumentList '/c', "ping -n 60 127.0.0.1 >nul & rem $script:marker-$Tag" -WindowStyle Hidden -PassThru
+        }
+        function Get-Candidates([string] $Pattern, [switch] $CommandLine) {
+            $prov = [PowerProc.ProcessProvider]::new()
+            $null = $prov.Refresh($true)
+            ,[PowerProc.Tui.KillCandidate[]]@([PowerProc.Tui.KillPicker]::FindCandidates($prov, [regex]::new($Pattern, 'IgnoreCase'), [bool]$CommandLine))
+        }
+    }
+    It 'folds children into their matched parent and kills the whole tree' {
+        $cmd = Start-Marked solo
+        try {
+            Start-Sleep -Milliseconds 800
+            $c = Get-Candidates "$script:marker-solo" -CommandLine
+            $c | Should -HaveCount 1
+            $c[0].Id | Should -Be $cmd.Id
+            $c[0].CanKill | Should -BeTrue
+            $ids = @($cmd.Id) + $c[0].Descendants.Id
+            $ids.Count | Should -BeGreaterThan 1
+            $results = Stop-PpProcessMatch "$script:marker-solo" -MatchCommandLine -Force -PassThru
+            $results.Success | Should -Not -Contain $false
+            Wait-Until { -not ($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) } | Should -BeTrue
+        }
+        finally { if (-not $cmd.HasExited) { Stop-PpProcess -Id $cmd.Id -Tree -Confirm:$false -ErrorAction SilentlyContinue } }
+    }
+    It 'picks with arrows, marks with Space, toggles tree mode and cancels' {
+        $a = Start-Marked a; $b = Start-Marked b
+        try {
+            Start-Sleep -Milliseconds 800
+            $c = Get-Candidates "$script:marker-[ab]" -CommandLine
+            $c | Should -HaveCount 2
+            $one = [PowerProc.Tui.KillPicker]::Simulate($c, 'x', 'Down', 'Enter')
+            $one.Targets | Should -HaveCount 1
+            $one.Targets[0].Id | Should -Be $c[1].Id
+            $one.Tree | Should -BeTrue
+            ([PowerProc.Tui.KillPicker]::Simulate($c, 'x', 'Space', 'Space', 'Enter')).Targets | Should -HaveCount 2
+            ([PowerProc.Tui.KillPicker]::Simulate($c, 'x', 'a', 'Enter')).Targets | Should -HaveCount 2
+            ([PowerProc.Tui.KillPicker]::Simulate($c, 'x', 't', 'Enter')).Tree | Should -BeFalse
+            [PowerProc.Tui.KillPicker]::Simulate($c, 'x', 'Esc') | Should -BeNullOrEmpty
+            $screen = [PowerProc.Tui.KillPicker]::RenderToText($c, 'edge', 110, 'Space')
+            $screen | Should -Match '/edge/'
+            $screen | Should -Match 'cmd\.exe'
+            $screen | Should -Match '1 marked'
+            $screen | Should -Match 'kill tree'
+            $a.HasExited | Should -BeFalse
+        }
+        finally { foreach ($p in $a, $b) { if (-not $p.HasExited) { Stop-PpProcess -Id $p.Id -Tree -Confirm:$false -ErrorAction SilentlyContinue } } }
+    }
+    It 'supports -WhatIf' {
+        $cmd = Start-Marked whatif
+        try {
+            Start-Sleep -Milliseconds 800
+            Stop-PpProcessMatch "$script:marker-whatif" -MatchCommandLine -WhatIf
+            Start-Sleep -Milliseconds 200
+            $cmd.HasExited | Should -BeFalse
+        }
+        finally { Stop-PpProcess -Id $cmd.Id -Tree -Confirm:$false -ErrorAction SilentlyContinue }
+    }
+    It 'never offers this session or the processes hosting it' {
+        $all = Get-Candidates '^pwsh\.exe$'
+        $c = @($all | Where-Object { $_.Id -eq $PID -or $_.Descendants.Id -contains $PID })
+        $c | Should -HaveCount 1
+        $c.CanKill | Should -BeFalse
+        $c.BlockReason | Should -Match 'current PowerShell session'
+    }
+    It 'never offers protected processes' {
+        $c = Get-Candidates '^lsass\.exe$'
+        $c.CanKill | Should -Not -Contain $true
+        { Stop-PpProcessMatch '^lsass\.exe$' -Force -ErrorAction Stop } | Should -Throw '*Refusing*'
+        Get-Process lsass | Should -Not -BeNullOrEmpty
     }
 }
 

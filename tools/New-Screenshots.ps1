@@ -11,6 +11,7 @@
 [CmdletBinding()]
 param(
     [string] $OutDir = (Join-Path $PSScriptRoot '..\docs\screenshots'),
+    [string[]] $Only,          # regenerate just these shots, e.g. -Only pk
     [switch] $KeepSvg
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +47,7 @@ foreach ($a in Get-NetIPAddress -ErrorAction SilentlyContinue) {
 foreach ($k in @($redact.Keys)) { if ($redact[$k].Length -gt $k.Length) { $redact[$k] = $redact[$k].Substring(0, $k.Length) } }
 
 function Save-Shot([PowerProc.Tui.Canvas] $Canvas, [string] $Name, [string] $Title) {
+    if ($Only -and $Only -notcontains $Name) { return }
     $Canvas.Redact($redact)
     $svg = $Canvas.ToSvg($Title, 15)
     $svgPath = Join-Path $OutDir "$Name.svg"
@@ -61,8 +63,11 @@ function Save-Shot([PowerProc.Tui.Canvas] $Canvas, [string] $Name, [string] $Tit
             '--headless=new', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=2',
             '--default-background-color=00000000', "--user-data-dir=$profileDir", "--window-size=$w,$h",
             "--screenshot=$png", ([Uri]$svgPath).AbsoluteUri)
-        if (-not $p.WaitForExit(30000)) { $p.Kill() }
+        if (-not $p.WaitForExit(30000)) { $p.Kill($true) }
         for ($i = 0; $i -lt 20 -and -not (Test-Path $png); $i++) { Start-Sleep -Milliseconds 250 }
+        # Headless Edge can outlive the launcher; stop anything still using this shot's profile.
+        $leftover = Get-PpProcess msedge -SampleMilliseconds 0 | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profileDir) }
+        foreach ($l in $leftover) { Stop-PpProcess -Id $l.Id -Tree -Confirm:$false -ErrorAction SilentlyContinue }
         try { [IO.Directory]::Delete($profileDir, $true) } catch { }
     }
     if (-not (Test-Path $png)) { throw "Edge did not produce $Name.png" }
@@ -123,6 +128,15 @@ try {
         }
         $summary.Command = 'cmd /c "echo hello> %TEMP%\demo.txt & reg add HKCU\Software\PowerProcDemo ... & curl.exe https://example.com & del ..."'
         Save-Shot (Get-Console 'Trace-PpCommand { cmd /c "..." } -Summary' ($summary | Format-List) 160) 'cmdlet-trace' 'Trace-PpCommand -Summary'
+    }
+
+    # pk: the inline picker, filled with this machine's real "edge" matches.
+    if (-not $Only -or $Only -contains 'pk') {
+        $prov = [PowerProc.ProcessProvider]::new()
+        $null = $prov.Refresh($true); Start-Sleep -Milliseconds 500; $null = $prov.Refresh($true)
+        $found = [PowerProc.Tui.KillCandidate[]]@([PowerProc.Tui.KillPicker]::FindCandidates($prov, [regex]::new('edge', 'IgnoreCase'), $false))
+        $picker = [PowerProc.Tui.KillPicker]::RenderToCanvas($found, 'edge', 128, [string[]]@('Down'))
+        Save-Shot (Get-Console 'pk edge' $picker.ToAnsi() 130) 'pk' 'pk — pick what to kill'
     }
 }
 finally {

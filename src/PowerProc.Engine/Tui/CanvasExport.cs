@@ -156,6 +156,18 @@ namespace PowerProc.Tui
             return new Style(fg, bg, attr);
         }
 
+        /// <summary>The grid as text with ANSI colors, one line per row (the inverse of <see cref="FromAnsi"/>).</summary>
+        public string ToAnsi()
+        {
+            var sb = new StringBuilder();
+            for (int y = 0; y < Height; y++)
+            {
+                AppendRowAnsi(sb, y);
+                sb.Append('\n');
+            }
+            return sb.ToString();
+        }
+
         /// <summary>Renders the canvas as an SVG "terminal window". Text is pinned to the cell grid.</summary>
         public string ToSvg(string title = null, double fontSize = 15)
         {
