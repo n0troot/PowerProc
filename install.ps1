@@ -110,7 +110,7 @@ try {
             if ($exeAsset -and -not $NoExe) { Invoke-WebRequest $exeAsset.browser_download_url -OutFile (Join-Path $work 'pp.exe') }
         }
         $zip = Get-ChildItem $work -Filter 'PowerProc-*.zip' | Select-Object -First 1
-        Expand-Archive $zip.FullName -DestinationPath $work
+        Expand-Archive $zip.FullName -DestinationPath $work -WhatIf:$false
         $staged = Join-Path $work 'PowerProc'
         $exe = Join-Path $work 'pp.exe'
     }
