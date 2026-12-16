@@ -20,6 +20,10 @@ namespace PowerProc.Tracing
         public int[] EventIds { get; set; }
         /// <summary>Only events from these processes (up to 8; filtered by ETW itself where supported).</summary>
         public int[] ProcessIds { get; set; }
+        /// <summary>Have ETW capture a call stack with each event.</summary>
+        public bool Stacks { get; set; }
+        /// <summary>With <see cref="Stacks"/>: only these event IDs get a stack (stack walks are not free).</summary>
+        public int[] StackEventIds { get; set; }
         public override string ToString() => Name ?? Id.ToString();
     }
 
@@ -85,12 +89,15 @@ namespace PowerProc.Tracing
         /// EVENT_TRACE_FLAG_* values for the kernel system provider (e.g. 0x1 = process events, which carry
         /// command lines). Uses a system-logger session; falls back to a plain session if that's unavailable.
         /// </param>
-        public static TraceSession Start(IReadOnlyList<EtwProviderSpec> providers, RecordHandler handler, uint bufferKB = 64, uint maxBuffers = 256, uint systemFlags = 0)
+        /// <param name="logFile">Also write every event to this .etl file (real-time delivery continues).</param>
+        /// <param name="maxFileMB">Size cap for <paramref name="logFile"/>; logging to the file stops when it is reached.</param>
+        public static TraceSession Start(IReadOnlyList<EtwProviderSpec> providers, RecordHandler handler, uint bufferKB = 64, uint maxBuffers = 256, uint systemFlags = 0,
+            string logFile = null, uint maxFileMB = 0)
         {
             if (!Environment.Is64BitProcess) throw new PlatformNotSupportedException("PowerProc tracing requires 64-bit PowerShell.");
             CleanupStale();
             string name = $"{Prefix}{Environment.ProcessId}-{Interlocked.Increment(ref _counter)}";
-            var s = new TraceSession(name, providers, handler);
+            var s = new TraceSession(name, providers, handler) { LogFile = logFile, _maxFileMB = maxFileMB };
             try
             {
                 s.StartSession(bufferKB, maxBuffers, systemFlags);
@@ -126,6 +133,8 @@ namespace PowerProc.Tracing
         }
 
         public bool IsSystemLogger { get; private set; }
+        public string LogFile { get; private set; }
+        private uint _maxFileMB;
 
         private void StartSession(uint bufferKB, uint maxBuffers, uint systemFlags)
         {
@@ -163,6 +172,15 @@ namespace PowerProc.Tracing
             props->EnableFlags = systemFlags;
             props->FlushTimer = 1;
             props->LogFileNameOffset = 0;
+            if (LogFile != null)
+            {
+                if (LogFile.Length >= NameChars) throw new ArgumentException("The trace file path is too long.");
+                props->LogFileMode |= Etw.EVENT_TRACE_FILE_MODE_SEQUENTIAL;
+                props->MaximumFileSize = _maxFileMB;
+                props->LogFileNameOffset = PropertiesSize + NameChars * 2;
+                fixed (char* src = LogFile)
+                    Buffer.MemoryCopy(src, (byte*)_props + props->LogFileNameOffset, NameChars * 2, LogFile.Length * 2);
+            }
 
             int err = Etw.StartTraceW(out _sessionHandle, Name, _props);
             if (err == Etw.ERROR_ALREADY_EXISTS)
@@ -182,12 +200,19 @@ namespace PowerProc.Tracing
             foreach (var p in Providers)
             {
                 var id = p.Id;
-                IntPtr parameters = BuildEnableParameters(p, out var allocations);
+                var allocations = new List<IntPtr>();
                 try
                 {
+                    IntPtr parameters = BuildEnableParameters(p, allocations, true);
                     int err = Etw.EnableTraceEx2(_sessionHandle, ref id, Etw.EVENT_CONTROL_CODE_ENABLE_PROVIDER, p.Level, p.MatchAnyKeyword, p.MatchAllKeyword, 0, parameters);
                     if (err == 87 /* ERROR_INVALID_PARAMETER: filters unsupported */ && parameters != IntPtr.Zero)
-                        err = Etw.EnableTraceEx2(_sessionHandle, ref id, Etw.EVENT_CONTROL_CODE_ENABLE_PROVIDER, p.Level, p.MatchAnyKeyword, p.MatchAllKeyword, 0, IntPtr.Zero);
+                    {
+                        // Keep the stack property if that's all the provider will take.
+                        parameters = BuildEnableParameters(p, allocations, false);
+                        err = Etw.EnableTraceEx2(_sessionHandle, ref id, Etw.EVENT_CONTROL_CODE_ENABLE_PROVIDER, p.Level, p.MatchAnyKeyword, p.MatchAllKeyword, 0, parameters);
+                        if (err == 87 && parameters != IntPtr.Zero)
+                            err = Etw.EnableTraceEx2(_sessionHandle, ref id, Etw.EVENT_CONTROL_CODE_ENABLE_PROVIDER, p.Level, p.MatchAnyKeyword, p.MatchAllKeyword, 0, IntPtr.Zero);
+                    }
                     if (err != 0) throw new Win32Exception(err, $"Enabling provider {p} failed: {new Win32Exception(err).Message}");
                 }
                 finally
@@ -199,25 +224,32 @@ namespace PowerProc.Tracing
 
         private const uint EVENT_FILTER_TYPE_PID = 0x80000004;
         private const uint EVENT_FILTER_TYPE_EVENT_ID = 0x80000200;
+        private const uint EVENT_FILTER_TYPE_STACKWALK = 0x80001000;
 
-        /// <summary>Builds ENABLE_TRACE_PARAMETERS with event-ID and PID filter descriptors.</summary>
-        private static IntPtr BuildEnableParameters(EtwProviderSpec p, out List<IntPtr> allocations)
+        /// <summary>
+        /// Builds ENABLE_TRACE_PARAMETERS: event-ID, PID and stack-walk filter descriptors, and the stack
+        /// trace property. Returns IntPtr.Zero when there is nothing to set.
+        /// </summary>
+        private static IntPtr BuildEnableParameters(EtwProviderSpec p, List<IntPtr> allocations, bool withFilters)
         {
-            allocations = new List<IntPtr>();
             var filters = new List<(IntPtr ptr, int size, uint type)>();
-            if (p.EventIds != null && p.EventIds.Length > 0)
+            (IntPtr, int, uint) EventIdFilter(int[] ids, uint type)
             {
-                int size = 4 + 2 * p.EventIds.Length;
+                int size = 4 + 2 * ids.Length;
                 IntPtr f = Marshal.AllocHGlobal(size);
                 allocations.Add(f);
                 byte* b = (byte*)f;
                 b[0] = 1; // FilterIn
                 b[1] = 0;
-                *(ushort*)(b + 2) = (ushort)p.EventIds.Length;
-                for (int i = 0; i < p.EventIds.Length; i++) *(ushort*)(b + 4 + 2 * i) = (ushort)p.EventIds[i];
-                filters.Add((f, size, EVENT_FILTER_TYPE_EVENT_ID));
+                *(ushort*)(b + 2) = (ushort)ids.Length;
+                for (int i = 0; i < ids.Length; i++) *(ushort*)(b + 4 + 2 * i) = (ushort)ids[i];
+                return (f, size, type);
             }
-            if (p.ProcessIds != null && p.ProcessIds.Length > 0 && p.ProcessIds.Length <= 8)
+            if (withFilters && p.EventIds != null && p.EventIds.Length > 0)
+                filters.Add(EventIdFilter(p.EventIds, EVENT_FILTER_TYPE_EVENT_ID));
+            if (withFilters && p.Stacks && p.StackEventIds != null && p.StackEventIds.Length > 0)
+                filters.Add(EventIdFilter(p.StackEventIds, EVENT_FILTER_TYPE_STACKWALK));
+            if (withFilters && p.ProcessIds != null && p.ProcessIds.Length > 0 && p.ProcessIds.Length <= 8)
             {
                 int size = 4 * p.ProcessIds.Length;
                 IntPtr f = Marshal.AllocHGlobal(size);
@@ -225,9 +257,9 @@ namespace PowerProc.Tracing
                 for (int i = 0; i < p.ProcessIds.Length; i++) ((int*)f)[i] = p.ProcessIds[i];
                 filters.Add((f, size, EVENT_FILTER_TYPE_PID));
             }
-            if (filters.Count == 0) return IntPtr.Zero;
+            if (filters.Count == 0 && !p.Stacks) return IntPtr.Zero;
 
-            IntPtr desc = Marshal.AllocHGlobal(16 * filters.Count);
+            IntPtr desc = Marshal.AllocHGlobal(16 * Math.Max(1, filters.Count));
             allocations.Add(desc);
             for (int i = 0; i < filters.Count; i++)
             {
@@ -241,8 +273,12 @@ namespace PowerProc.Tracing
             new Span<byte>((void*)parameters, 48).Clear();
             byte* e = (byte*)parameters;
             *(uint*)e = 2; // ENABLE_TRACE_PARAMETERS_VERSION_2
-            *(IntPtr*)(e + 32) = desc;
-            *(uint*)(e + 40) = (uint)filters.Count;
+            if (p.Stacks) *(uint*)(e + 4) = Etw.EVENT_ENABLE_PROPERTY_STACK_TRACE;
+            if (filters.Count > 0)
+            {
+                *(IntPtr*)(e + 32) = desc;
+                *(uint*)(e + 40) = (uint)filters.Count;
+            }
             return parameters;
         }
 
@@ -437,6 +473,87 @@ namespace PowerProc.Tracing
                 return n.Equals("pwsh", StringComparison.OrdinalIgnoreCase) || n.Equals("powershell", StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
+        }
+    }
+}
+
+namespace PowerProc.Tracing
+{
+    /// <summary>Plays a saved .etl file through a record handler on a background thread.</summary>
+    internal sealed unsafe class TraceFileReader : IDisposable
+    {
+        private readonly RecordHandler _handler;
+        private readonly EventRecordCallback _callback;
+        private readonly BufferCallback _bufferCallback;
+        private IntPtr _namePtr;
+        private ulong _handle = Etw.INVALID_PROCESSTRACE_HANDLE;
+        private Thread _thread;
+        private volatile bool _cancel;
+
+        public string Path { get; }
+        public Exception Error { get; private set; }
+        public bool IsRunning => _thread != null && _thread.IsAlive;
+        /// <summary>Raised on the reader thread after the last event (or after an error or cancel).</summary>
+        public event Action Completed;
+
+        public TraceFileReader(string path, RecordHandler handler)
+        {
+            Path = System.IO.Path.GetFullPath(path);
+            _handler = handler;
+            _callback = OnEvent;
+            _bufferCallback = _ => _cancel ? 0u : 1u;
+        }
+
+        public void Start()
+        {
+            if (!System.IO.File.Exists(Path)) throw new System.IO.FileNotFoundException("Trace file not found.", Path);
+            _namePtr = Marshal.StringToHGlobalUni(Path);
+            var logfile = new EVENT_TRACE_LOGFILEW
+            {
+                LogFileName = _namePtr,
+                ProcessTraceMode = Etw.PROCESS_TRACE_MODE_EVENT_RECORD,
+                EventRecordCallback = Marshal.GetFunctionPointerForDelegate(_callback),
+                BufferCallback = Marshal.GetFunctionPointerForDelegate(_bufferCallback),
+            };
+            _handle = Etw.OpenTraceW(ref logfile);
+            if (_handle == Etw.INVALID_PROCESSTRACE_HANDLE)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"Cannot open trace file {Path}");
+            _thread = new Thread(() =>
+            {
+                try
+                {
+                    int err = Etw.ProcessTrace(new[] { _handle }, 1, IntPtr.Zero, IntPtr.Zero);
+                    if (err != 0 && err != 1223 /* ERROR_CANCELLED */ && !_cancel)
+                        Error = new Win32Exception(err, "Reading the trace file failed: " + new Win32Exception(err).Message);
+                }
+                catch (Exception ex) { Error = ex; }
+                finally
+                {
+                    try { Completed?.Invoke(); } catch { }
+                }
+            })
+            { IsBackground = true, Name = "PowerProc ETL reader" };
+            _thread.Start();
+        }
+
+        private void OnEvent(EVENT_RECORD* record)
+        {
+            if (_cancel) return;
+            try { _handler(record); }
+            catch (Exception ex) { Error ??= ex; }
+        }
+
+        public bool Wait(int timeoutMs) => _thread == null || _thread.Join(timeoutMs);
+
+        public void Cancel() => _cancel = true;
+        public bool Cancelled => _cancel;
+
+        public void Dispose()
+        {
+            _cancel = true;
+            if (_thread != null && !_thread.Join(10000)) return; // leave memory the thread may still use
+            if (_handle != Etw.INVALID_PROCESSTRACE_HANDLE) { Etw.CloseTrace(_handle); _handle = Etw.INVALID_PROCESSTRACE_HANDLE; }
+            if (_namePtr != IntPtr.Zero) { Marshal.FreeHGlobal(_namePtr); _namePtr = IntPtr.Zero; }
         }
     }
 }

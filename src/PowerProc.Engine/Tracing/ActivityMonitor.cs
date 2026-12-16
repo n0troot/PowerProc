@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using PowerProc.Native;
+using PowerProc.Symbols;
 
 namespace PowerProc.Tracing
 {
@@ -29,7 +30,10 @@ namespace PowerProc.Tracing
         internal static readonly Guid DnsProvider = new Guid("1c95126e-7eea-49a9-a3fe-a378b03ddb4d");
         /// <summary>Classic kernel (MOF) process events from the system logger: these include the command line.</summary>
         internal static readonly Guid MofProcessGuid = new Guid("3d6fa8d0-fe05-11d0-9dda-00c04fd7ba7c");
+        /// <summary>Classic kernel image load events, with a rundown of every loaded module at start.</summary>
+        internal static readonly Guid MofImageGuid = new Guid("2cb15d1d-5fc1-11d2-abe1-00a0c911f518");
         private const uint EVENT_TRACE_FLAG_PROCESS = 0x00000001;
+        private const uint EVENT_TRACE_FLAG_IMAGE_LOAD = 0x00000004;
         private const int HoldStartMs = 1500;
 
         private const int PendingTimeoutMs = 750;
@@ -67,11 +71,67 @@ namespace PowerProc.Tracing
         private string _lastMof;
         private int _selfPid = Environment.ProcessId;
 
+        // replay of a saved trace
+        private bool _replay;
+        private TraceFileReader _reader;
+        private DateTime _replayNow;
+        private int _replayTick;
+        private KeyValuePair<string, string>[] _deviceMap;
+        private volatile bool _completed;
+
+        // stacks and saving
+        private StackContext _stacks;
+        private TraceMeta _meta;
+        private List<ProcessInfo> _seedProcesses;
+
+        // registry read-after-write budget
+        private long _rawWindow;
+        private int _rawCount;
+
         public ActivityMonitor(ActivityFilter filter = null, int capacity = 200_000)
         {
             _queue = new BlockingCollection<ActivityEvent>(capacity);
             _filter = (filter ?? new ActivityFilter()).Compile();
         }
+
+        /// <summary>
+        /// Replays a trace saved with <see cref="OutputFile"/> (or any .etl with the same kernel providers)
+        /// through the same decoder. The .ppmeta.json saved next to it restores the names of processes,
+        /// files and keys that were open before tracing started, and the module lists for stacks.
+        /// </summary>
+        public static ActivityMonitor OpenTrace(string path, ActivityFilter filter = null, int capacity = 200_000)
+        {
+            var m = new ActivityMonitor(filter, capacity) { _replay = true, ReplayFile = System.IO.Path.GetFullPath(path) };
+            if (!System.IO.File.Exists(m.ReplayFile)) throw new System.IO.FileNotFoundException("Trace file not found.", m.ReplayFile);
+            m._stacks = new StackContext { Live = false };
+            string metaPath = TraceMeta.PathFor(m.ReplayFile);
+            if (System.IO.File.Exists(metaPath))
+            {
+                m.Meta = TraceMeta.Load(metaPath);
+                m.ApplyMeta(m.Meta);
+            }
+            return m;
+        }
+
+        /// <summary>Capture call stacks with events. Set before <see cref="Start"/>.</summary>
+        public ActivityStackMode Stacks { get; set; }
+        /// <summary>Also save the trace to this .etl file (plus a .ppmeta.json next to it). Set before <see cref="Start"/>.</summary>
+        public string OutputFile { get; set; }
+        /// <summary>Size cap for <see cref="OutputFile"/> in MB; the file stops growing when it is reached.</summary>
+        public uint MaxFileMB { get; set; } = 4096;
+        /// <summary>For a successful RegSetValue without captured data, read the value back from the registry.</summary>
+        public bool ReadRegistryValues { get; set; } = true;
+        public bool IsReplay => _replay;
+        public string ReplayFile { get; private set; }
+        /// <summary>The metadata of a replayed trace (null when it had none).</summary>
+        public TraceMeta Meta { get; private set; }
+        /// <summary>A replay has delivered its last event.</summary>
+        public bool IsCompleted => _completed;
+        public StackContext StackContext => _stacks;
+
+        private DateTime NowTime => _replay ? _replayNow : DateTime.Now;
+        private long NowMs => _replay ? _replayNow.Ticks / TimeSpan.TicksPerMillisecond : Environment.TickCount64;
+        private string Dos(string path) => DevicePath.ToDosPath(path, _deviceMap);
 
         /// <summary>The filter can be swapped while running; kinds that weren't enabled at start stay off.</summary>
         public ActivityFilter Filter
@@ -88,9 +148,9 @@ namespace PowerProc.Tracing
             }
         }
 
-        public bool IsRunning => _session != null && _session.IsRunning;
-        public Exception Error => _session?.ProcessingError;
-        public string SessionName => _session?.Name;
+        public bool IsRunning => _replay ? _reader != null && _reader.IsRunning : _session != null && _session.IsRunning;
+        public Exception Error => _replay ? _reader?.Error : _session?.ProcessingError;
+        public string SessionName => _replay ? ReplayFile : _session?.Name;
 
         /// <summary>Raised on the ETW thread for every emitted event, in addition to the queue.</summary>
         public event Action<ActivityEvent> EventEmitted;
@@ -99,19 +159,31 @@ namespace PowerProc.Tracing
 
         public void Start()
         {
-            if (_session != null) throw new InvalidOperationException("already started");
+            if (_session != null || _reader != null) throw new InvalidOperationException("already started");
+            if (_replay) { StartReplay(); return; }
+            if (string.IsNullOrWhiteSpace(OutputFile)) OutputFile = null; // PowerShell passes $null as ""
             var f = _filter;
             SeedProcesses();
             lock (_lock) SeedTracked();
+            bool stacks = Stacks != ActivityStackMode.Off, all = Stacks == ActivityStackMode.All;
+            if (stacks) _stacks = new StackContext { Live = true };
+            if (OutputFile != null)
+            {
+                OutputFile = System.IO.Path.GetFullPath(OutputFile);
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(OutputFile));
+                _meta = new TraceMeta { StartTime = DateTime.Now, Kinds = f.Kinds.ToString(), Stacks = Stacks.ToString(), EngineVersion = typeof(ActivityMonitor).Assembly.GetName().Version?.ToString() };
+            }
 
             var providers = new List<EtwProviderSpec>
             {
-                // Process start/stop is always needed to keep names and the child tree current.
+                // Process start/stop is always needed to keep names and the child tree current. Image loads
+                // also keep module lists current for stacks.
                 new EtwProviderSpec
                 {
                     Name = "Microsoft-Windows-Kernel-Process", Id = ProcessProvider,
-                    MatchAnyKeyword = 0x10 | (f.KindEnabled(ActivityCategory.Thread) ? 0x20UL : 0) | (f.KindEnabled(ActivityCategory.Image) ? 0x40UL : 0),
+                    MatchAnyKeyword = 0x10 | (f.KindEnabled(ActivityCategory.Thread) ? 0x20UL : 0) | (f.KindEnabled(ActivityCategory.Image) || stacks ? 0x40UL : 0),
                     EventIds = new[] { 1, 2, 3, 4, 5 },
+                    Stacks = stacks, StackEventIds = all ? null : new[] { 1, 3, 5 },
                 },
             };
             if (f.KindEnabled(ActivityCategory.File))
@@ -123,17 +195,28 @@ namespace PowerProc.Tracing
                     Name = "Microsoft-Windows-Kernel-File", Id = FileProvider,
                     MatchAnyKeyword = 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800,
                     EventIds = ids.ToArray(),
+                    // Create, write, set information, delete, rename. Never OperationEnd or the name events.
+                    Stacks = stacks, StackEventIds = all ? new[] { 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 31, 32, 33, 34 } : new[] { 12, 16, 17, 18, 19 },
                 });
             }
             if (f.KindEnabled(ActivityCategory.Registry))
-                providers.Add(new EtwProviderSpec { Name = "Microsoft-Windows-Kernel-Registry", Id = RegistryProvider, MatchAnyKeyword = 0xFFFF });
+                providers.Add(new EtwProviderSpec
+                {
+                    Name = "Microsoft-Windows-Kernel-Registry", Id = RegistryProvider, MatchAnyKeyword = 0xFFFF,
+                    Stacks = stacks, StackEventIds = all ? null : new[] { 1, 3, 5, 6 },
+                });
             if (f.KindEnabled(ActivityCategory.Network))
-                providers.Add(new EtwProviderSpec { Name = "Microsoft-Windows-Kernel-Network", Id = NetworkProvider, MatchAnyKeyword = 0x30 });
+                providers.Add(new EtwProviderSpec
+                {
+                    Name = "Microsoft-Windows-Kernel-Network", Id = NetworkProvider, MatchAnyKeyword = 0x30,
+                    Stacks = stacks, StackEventIds = all ? null : new[] { 12, 15, 28, 31 },
+                });
             if (f.KindEnabled(ActivityCategory.Dns))
                 providers.Add(new EtwProviderSpec { Name = "Microsoft-Windows-DNS-Client", Id = DnsProvider, EventIds = new[] { 3008 } });
 
             _clock.Start();
-            _session = TraceSession.Start(providers, OnRecord, systemFlags: EVENT_TRACE_FLAG_PROCESS);
+            uint systemFlags = EVENT_TRACE_FLAG_PROCESS | (stacks ? EVENT_TRACE_FLAG_IMAGE_LOAD : 0);
+            _session = TraceSession.Start(providers, OnRecord, systemFlags: systemFlags, logFile: OutputFile, maxFileMB: OutputFile != null ? MaxFileMB : 0);
             _flushTimer = new Timer(_ => FlushPending(false), null, 100, 100);
 
             if (f.KindEnabled(ActivityCategory.File) || f.KindEnabled(ActivityCategory.Registry))
@@ -141,6 +224,114 @@ namespace PowerProc.Tracing
                 bool files = f.KindEnabled(ActivityCategory.File), keys = f.KindEnabled(ActivityCategory.Registry);
                 Task.Run(() => SeedObjectNames(files, keys));
             }
+            // Without the kernel image rundown (no system logger slot), a saved trace needs every running
+            // process's modules up front, or stacks from processes nobody looked at live won't resolve.
+            if (stacks && OutputFile != null && !_session.IsSystemLogger)
+                Task.Run(SeedAllModules);
+        }
+
+        private void SeedAllModules()
+        {
+            var procs = _seedProcesses;
+            if (procs == null) return;
+            foreach (var p in procs)
+            {
+                if (_stacks.ForProcess(p.Id, false) != null) continue;
+                var mods = StackContext.LoadProcessLive(p.Id);
+                if (mods == null) continue;
+                var t = _stacks.ForProcess(p.Id);
+                foreach (var m in mods) t.Add(m);
+            }
+        }
+
+        private void StartReplay()
+        {
+            lock (_lock) SeedTracked();
+            _clock.Start();
+            _reader = new TraceFileReader(ReplayFile, OnRecord);
+            _reader.Completed += () =>
+            {
+                FlushPending(true);
+                _completed = true;
+                _queue.CompleteAdding();
+            };
+            _reader.Start();
+        }
+
+        private void ApplyMeta(TraceMeta meta)
+        {
+            foreach (var p in meta.Processes)
+                _procs[p.Id] = new ProcEntry { Name = p.Name, Path = p.Path, CreateTime = p.CreateTime, ParentId = p.ParentId };
+            foreach (var p in meta.Processes)
+                if (!string.IsNullOrEmpty(p.CommandLine)) _commandLines[p.Id] = p.CommandLine;
+            foreach (var kv in meta.FileObjects) _fileObjects[kv.Key] = kv.Value;
+            foreach (var kv in meta.KeyObjects) _keyObjects[kv.Key] = kv.Value;
+            foreach (var kv in meta.HostNames) HostNames.Observe(kv.Key, kv.Value);
+            if (meta.Devices.Count > 0) _deviceMap = meta.Devices.ToArray();
+            foreach (var i in meta.Images)
+            {
+                _stacks.SetImage(i.Path, TraceMeta.ToPe(i));
+                SymbolResolver.SetMicrosoft(i.Path, i.Microsoft);
+            }
+            foreach (var kv in meta.Modules)
+            {
+                var t = _stacks.ForProcess(kv.Key);
+                foreach (var m in kv.Value) t.Add(new LoadedModule { Base = m.Base, Size = m.Size, Path = m.Path, Name = System.IO.Path.GetFileName(m.Path) });
+            }
+            foreach (var m in meta.KernelModules)
+                _stacks.Kernel.Add(new LoadedModule { Base = m.Base, Size = m.Size, Path = m.Path, Name = System.IO.Path.GetFileName(m.Path) });
+        }
+
+        /// <summary>Writes the .ppmeta.json for <see cref="OutputFile"/>.</summary>
+        private void SaveMeta()
+        {
+            var meta = _meta;
+            if (meta == null) return;
+            meta.StopTime = DateTime.Now;
+            meta.SystemLogger = _session?.IsSystemLogger ?? false;
+            var seedIds = new HashSet<int>();
+            if (_seedProcesses != null)
+            {
+                foreach (var p in _seedProcesses)
+                {
+                    seedIds.Add(p.Id);
+                    lock (_lock)
+                    {
+                        _procs.TryGetValue(p.Id, out var e);
+                        meta.Processes.Add(new TraceMeta.Proc { Id = p.Id, ParentId = p.ParentId, Name = p.Name, Path = e?.Path, CreateTime = p.CreateTimeRaw });
+                    }
+                }
+            }
+            meta.Devices.AddRange(DevicePath.CurrentMap);
+            foreach (var kv in HostNames.Export()) meta.HostNames[kv.Key] = kv.Value;
+            if (_stacks != null)
+            {
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in _stacks.Processes)
+                {
+                    if (!seedIds.Contains(kv.Key)) continue; // processes started later rebuild theirs from image events
+                    var list = new List<TraceMeta.Module>();
+                    foreach (var m in kv.Value.Snapshot()) { list.Add(new TraceMeta.Module { Base = m.Base, Size = m.Size, Path = m.Path }); paths.Add(m.Path); }
+                    if (list.Count > 0) meta.Modules[kv.Key] = list;
+                }
+                // Signatures for every module seen (including ones loaded during the trace).
+                foreach (var kv in _stacks.Processes) foreach (var m in kv.Value.Snapshot()) paths.Add(m.Path);
+                var kernel = _stacks.Kernel.Snapshot();
+                if (kernel.Count == 0) kernel = KernelModules.Query();
+                foreach (var m in kernel)
+                {
+                    if (m.Base == 0) continue;
+                    meta.KernelModules.Add(new TraceMeta.Module { Base = m.Base, Size = m.Size, Path = m.Path });
+                    paths.Add(m.Path);
+                }
+                foreach (var p in paths)
+                {
+                    if (string.IsNullOrEmpty(p)) continue;
+                    var pe = _stacks.Image(p);
+                    if (pe != null) meta.Images.Add(TraceMeta.FromPe(p, pe));
+                }
+            }
+            meta.Save(TraceMeta.PathFor(OutputFile));
         }
 
         public bool TryTake(out ActivityEvent ev, int timeoutMs) => _queue.TryTake(out ev, timeoutMs);
@@ -175,7 +366,7 @@ namespace PowerProc.Tracing
                 QueueLength = _queue.Count,
                 Elapsed = _clock.Elapsed,
                 SessionName = _session?.Name,
-                SystemLogger = _session?.IsSystemLogger ?? false,
+                SystemLogger = _replay ? Meta?.SystemLogger ?? false : _session?.IsSystemLogger ?? false,
                 KernelProcessEvents = Interlocked.Read(ref _mofProcess),
                 LastKernelProcessEvent = _lastMof,
             };
@@ -196,16 +387,33 @@ namespace PowerProc.Tracing
 
         public void Stop()
         {
+            if (_replay)
+            {
+                _reader?.Cancel();
+                _reader?.Wait(10000);
+                if (!_queue.IsAddingCompleted) { FlushPending(true); _queue.CompleteAdding(); }
+                return;
+            }
             _flushTimer?.Dispose();
             _flushTimer = null;
+            bool wasRunning = _session != null && !_queue.IsAddingCompleted;
             _session?.Stop();
             FlushPending(true);
-            _queue.CompleteAdding();
+            if (!_queue.IsAddingCompleted) _queue.CompleteAdding();
+            if (wasRunning && OutputFile != null)
+            {
+                try { SaveMeta(); } catch (Exception ex) { MetaError = ex; }
+            }
         }
+
+        /// <summary>Set when the .ppmeta.json next to <see cref="OutputFile"/> could not be written.</summary>
+        public Exception MetaError { get; private set; }
 
         public void Dispose()
         {
             try { Stop(); } catch { }
+            _reader?.Dispose();
+            _reader = null;
             _session = null;
         }
 
@@ -215,6 +423,7 @@ namespace PowerProc.Tracing
         {
             List<ProcessInfo> list;
             try { list = SystemProcessQuery.Query(); } catch { return; }
+            _seedProcesses = list;
             lock (_lock)
             {
                 foreach (var p in list)
@@ -267,6 +476,7 @@ namespace PowerProc.Tracing
                         foreach (var h in handles)
                         {
                             if (h.Name != null && !_keyObjects.ContainsKey(h.Object)) _keyObjects[h.Object] = h.Name;
+                            if (h.Name != null && _meta != null) _meta.KeyObjects[h.Object] = h.Name;
                         }
                     }
                 }
@@ -278,6 +488,7 @@ namespace PowerProc.Tracing
                         foreach (var h in handles)
                         {
                             if (h.Name != null && !_fileObjects.ContainsKey(h.Object)) _fileObjects[h.Object] = h.Name;
+                            if (h.Name != null && _meta != null) _meta.FileObjects[h.Object] = h.Name;
                         }
                     }
                 }
@@ -290,7 +501,7 @@ namespace PowerProc.Tracing
         private ProcEntry Proc(int pid)
         {
             if (_procs.TryGetValue(pid, out var e)) return e;
-            string path = ProcessInspector.GetImagePath(pid);
+            string path = _replay ? null : ProcessInspector.GetImagePath(pid);
             e = new ProcEntry { Name = path != null ? System.IO.Path.GetFileName(path) : $"<{pid}>", Path = path };
             _procs[pid] = e;
             return e;
@@ -346,7 +557,7 @@ namespace PowerProc.Tracing
         {
             if (!_heldStarts.TryGetValue(pid, out var held)) return;
             _heldStarts.Remove(pid);
-            if (!_commandLines.TryGetValue(pid, out var cmd) || string.IsNullOrEmpty(cmd)) cmd = ProcessInspector.GetCommandLine(pid);
+            if ((!_commandLines.TryGetValue(pid, out var cmd) || string.IsNullOrEmpty(cmd)) && !_replay) cmd = ProcessInspector.GetCommandLine(pid);
             foreach (var e in held.events)
             {
                 if (e.Category == ActivityCategory.Process && !string.IsNullOrEmpty(cmd))
@@ -367,8 +578,19 @@ namespace PowerProc.Tracing
                 return;
             }
             Interlocked.Increment(ref _emitted);
+            if (_stacks != null && e.Raw?.Stack != null) e.RawStack = _stacks.Map(e.Raw.ProcessId, e.Raw.Stack);
             try { EventEmitted?.Invoke(e); } catch { }
-            if (QueueEvents && !_queue.IsAddingCompleted && !_queue.TryAdd(e)) Interlocked.Increment(ref _dropped);
+            if (!QueueEvents || _queue.IsAddingCompleted) return;
+            if (_replay)
+            {
+                // A file can be read as fast as the consumer takes events: wait instead of dropping.
+                while (!_queue.IsAddingCompleted && _reader != null && !_reader.Cancelled)
+                {
+                    try { if (_queue.TryAdd(e, 100)) return; } catch (InvalidOperationException) { return; }
+                }
+                return;
+            }
+            if (!_queue.TryAdd(e)) Interlocked.Increment(ref _dropped);
         }
 
         private void FlushPending(bool all)
@@ -377,13 +599,13 @@ namespace PowerProc.Tracing
             {
                 if (_heldStarts.Count > 0)
                 {
-                    long now = Environment.TickCount64;
+                    long now = NowMs;
                     var expired = new List<int>();
                     foreach (var kv in _heldStarts) if (all || kv.Value.deadline <= now) expired.Add(kv.Key);
                     foreach (int pid in expired) ReleaseHeld(pid);
                 }
                 if (_pending.Count == 0) return;
-                DateTime cutoff = DateTime.Now.AddMilliseconds(-PendingTimeoutMs);
+                DateTime cutoff = NowTime.AddMilliseconds(-PendingTimeoutMs);
                 List<ulong> done = null;
                 foreach (var kv in _pending)
                 {
@@ -416,6 +638,12 @@ namespace PowerProc.Tracing
             Interlocked.Increment(ref _raw);
             ref var h = ref r->EventHeader;
             int id = h.EventDescriptor.Id;
+            if (_replay)
+            {
+                _replayNow = DateTime.FromFileTime(h.TimeStamp);
+                // Time only moves with the events in a file, so expire held operations as it advances.
+                if (++_replayTick % 512 == 0) FlushPending(false);
+            }
             lock (_lock)
             {
                 if (h.ProviderId == FileProvider)
@@ -456,10 +684,35 @@ namespace PowerProc.Tracing
                     Interlocked.Increment(ref _decoded);
                     OnNetwork(ev);
                 }
+                else if (h.ProviderId == MofImageGuid)
+                {
+                    // 10 = load, 3 = rundown of modules loaded before the trace, 2 = unload.
+                    int opcode = h.EventDescriptor.Opcode;
+                    if (_stacks == null || (opcode != 10 && opcode != 3 && opcode != 2)) return;
+                    var ev = _decoder.Decode(r);
+                    int pid = (int)ev.GetUInt64("ProcessId");
+                    ulong imageBase = ev.GetUInt64("ImageBase");
+                    if (opcode == 2) _stacks.ImageUnloaded(pid, imageBase);
+                    else _stacks.ImageLoaded(pid, imageBase, ev.GetUInt64("ImageSize"), KernelModules.NormalizePath(Dos(ev.GetString("FileName"))));
+                }
                 else if (h.ProviderId == MofProcessGuid)
                 {
                     int opcode = h.EventDescriptor.Opcode;
                     Interlocked.Increment(ref _mofProcess);
+                    if (opcode == 3 && _replay)
+                    {
+                        // Rundown of processes running when the trace started: names for a trace without metadata.
+                        var rd = _decoder.Decode(r);
+                        int rpid = (int)rd.GetUInt64("ProcessId");
+                        if (rpid != 0 && !_procs.ContainsKey(rpid))
+                        {
+                            string img = rd.GetString("ImageFileName");
+                            _procs[rpid] = new ProcEntry { Name = img ?? $"<{rpid}>", ParentId = (int)rd.GetUInt64("ParentId") };
+                        }
+                        string rcmd = rd.GetString("CommandLine");
+                        if (rpid != 0 && !string.IsNullOrEmpty(rcmd) && !_commandLines.ContainsKey(rpid)) _commandLines[rpid] = rcmd;
+                        return;
+                    }
                     if (opcode != 1) return; // Start only (3 = rundown of existing processes)
                     var ev = _decoder.Decode(r);
                     _lastMof = $"v{ev.Version} op{opcode} {ev.PropertiesText}";
@@ -492,7 +745,8 @@ namespace PowerProc.Tracing
                 case 1:
                 {
                     int ppid = (int)ev.GetUInt64("ParentProcessID");
-                    string image = DevicePath.ToDosPath(ev.GetString("ImageName"));
+                    string image = Dos(ev.GetString("ImageName"));
+                    _stacks?.ProcessStarted(pid);
                     long create = ev.Get("CreateTime") is DateTime dt ? dt.ToFileTime() : 0;
                     var entry = new ProcEntry
                     {
@@ -509,7 +763,7 @@ namespace PowerProc.Tracing
                         || (src.IncludeChildren && _filter.HasProcessScope && PidPasses(ppid)))
                         _tracked.Add(pid);
 
-                    if (!_commandLines.TryGetValue(pid, out var cmd) || string.IsNullOrEmpty(cmd)) cmd = ProcessInspector.GetCommandLine(pid);
+                    if ((!_commandLines.TryGetValue(pid, out var cmd) || string.IsNullOrEmpty(cmd)) && !_replay) cmd = ProcessInspector.GetCommandLine(pid);
                     if (string.IsNullOrEmpty(cmd)) cmd = null;
                     var parent = Proc(ppid);
                     var create1 = NewEvent(ev, ActivityCategory.Process, "Process Create", ppid);
@@ -532,7 +786,7 @@ namespace PowerProc.Tracing
                     else
                     {
                         if (_heldStarts.ContainsKey(pid)) ReleaseHeld(pid);
-                        _heldStarts[pid] = (Environment.TickCount64 + HoldStartMs, new List<ActivityEvent> { create1, start });
+                        _heldStarts[pid] = (NowMs + HoldStartMs, new List<ActivityEvent> { create1, start });
                     }
                     break;
                 }
@@ -545,7 +799,7 @@ namespace PowerProc.Tracing
                     e.Detail = $"Exit Status: {code} (0x{code:x}), Peak Private Bytes: {FormatBytes(ev.GetUInt64("CommitPeak"))}, " +
                                $"Read: {ev.GetUInt64("ReadTransferKiloBytes")} KB, Written: {ev.GetUInt64("WriteTransferKiloBytes")} KB";
                     Emit(e);
-                    if (_procs.TryGetValue(pid, out var pe)) pe.ExitedTicks = Environment.TickCount64;
+                    if (_procs.TryGetValue(pid, out var pe)) pe.ExitedTicks = NowMs;
                     _tracked.Remove(pid);
                     _pidMatchCache.Remove(pid);
                     _commandLines.Remove(pid);
@@ -564,7 +818,8 @@ namespace PowerProc.Tracing
                 case 5:
                 {
                     var e = NewEvent(ev, ActivityCategory.Image, "Load Image", pid);
-                    e.Path = DevicePath.ToDosPath(ev.GetString("ImageName"));
+                    e.Path = Dos(ev.GetString("ImageName"));
+                    _stacks?.ImageLoaded(pid, ev.GetUInt64("ImageBase"), ev.GetUInt64("ImageSize"), e.Path);
                     e.Detail = $"Image Base: 0x{ev.GetUInt64("ImageBase"):x}, Image Size: 0x{ev.GetUInt64("ImageSize"):x}";
                     Emit(e);
                     break;
@@ -575,7 +830,7 @@ namespace PowerProc.Tracing
         private void PruneExited()
         {
             if (_procs.Count < 4096) return;
-            long cutoff = Environment.TickCount64 - 60_000;
+            long cutoff = NowMs - 60_000;
             var dead = new List<int>();
             foreach (var kv in _procs) if (kv.Value.ExitedTicks != 0 && kv.Value.ExitedTicks < cutoff) dead.Add(kv.Key);
             foreach (int d in dead) _procs.Remove(d);
@@ -632,7 +887,7 @@ namespace PowerProc.Tracing
                     if (key != 0 && !string.IsNullOrEmpty(name))
                     {
                         Trim(_fileKeys, 500_000);
-                        _fileKeys[key] = DevicePath.ToDosPath(name);
+                        _fileKeys[key] = Dos(name);
                     }
                     return;
                 }
@@ -663,7 +918,7 @@ namespace PowerProc.Tracing
                 case 28: // SetLinkPath
                 {
                     ulong irp = ev.GetUInt64("Irp");
-                    string path = DevicePath.ToDosPath(ev.GetString("FilePath"));
+                    string path = Dos(ev.GetString("FilePath"));
                     if (_pending.TryGetValue(irp, out var e))
                     {
                         if (ev.EventId == 26) e.Path ??= path;
@@ -679,7 +934,7 @@ namespace PowerProc.Tracing
             {
                 case 12:
                 {
-                    string name = DevicePath.ToDosPath(ev.GetString("FileName"));
+                    string name = Dos(ev.GetString("FileName"));
                     ulong fo = ev.GetUInt64("FileObject");
                     if (fo != 0 && name != null)
                     {
@@ -887,9 +1142,17 @@ namespace PowerProc.Tracing
                 {
                     path = KeyPath(ev);
                     string value = ev.GetString("ValueName");
-                    path = (path ?? "") + "\\" + (string.IsNullOrEmpty(value) ? "(Default)" : value);
-                    if (ev.EventId == 5) e.Detail = SetValueDetail(ev);
+                    if (ev.EventId == 5)
+                    {
+                        e.Detail = SetValueDetail(ev);
+                        if (status == 0 && !_replay && ReadRegistryValues && !(ev.Get("CapturedData") is byte[] cd && cd.Length > 0) && ReadBudget())
+                        {
+                            string data = RegistryValueReader.Read(path, value);
+                            if (data != null) e.Detail += ", Data (read after write): " + data;
+                        }
+                    }
                     else if (ev.EventId == 7) e.Detail = $"Length: {ev.GetUInt64("DataSize")}";
+                    path = (path ?? "") + "\\" + (string.IsNullOrEmpty(value) ? "(Default)" : value);
                     break;
                 }
                 case 4:
@@ -964,7 +1227,7 @@ namespace PowerProc.Tracing
             var remote = ev.Get("daddr") as IPAddress;
             var local = ev.Get("saddr") as IPAddress;
             int dport = (int)ev.GetUInt64("dport"), sport = (int)ev.GetUInt64("sport");
-            string host = HostNames.Get(remote, lookup: true);
+            string host = HostNames.Get(remote, lookup: !_replay);
             string remoteText = remote == null ? "?" : (host != null ? $"{host} ({remote})" : remote.ToString());
             e.Path = $"{ConnectionInfo.Endpoint(local, sport)} -> {remoteText}:{dport}";
             e.RemoteAddress = remote?.ToString();
@@ -1021,6 +1284,14 @@ namespace PowerProc.Tracing
             e.IsFailure = status != 0;
             e.Detail = $"Type: {DnsType(ev.GetUInt64("QueryType"))}" + (ips.Count > 0 ? ", Results: " + string.Join(", ", ips) : "");
             Emit(e);
+        }
+
+        /// <summary>At most 200 registry reads a second, so a process hammering RegSetValue can't slow the trace.</summary>
+        private bool ReadBudget()
+        {
+            long now = Environment.TickCount64 / 1000;
+            if (now != _rawWindow) { _rawWindow = now; _rawCount = 0; }
+            return ++_rawCount <= 200;
         }
 
         private static string FormatBytes(ulong b)

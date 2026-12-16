@@ -49,6 +49,13 @@ namespace PowerProc.Tui
             _table.Columns.Add(new Column<Row> { Title = "Private", Width = 10, AlignRight = true, Text = r => Fmt.Bytes(r.P.PrivateBytes), Sort = (a, b) => a.P.PrivateBytes.CompareTo(b.P.PrivateBytes) });
             _table.Columns.Add(new Column<Row> { Title = "Working set", Width = 11, AlignRight = true, Priority = 5, Text = r => Fmt.Bytes(r.P.WorkingSet), Style = (r, s) => s.WithFg(Theme.FgDim), Sort = (a, b) => a.P.WorkingSet.CompareTo(b.P.WorkingSet) });
             _table.Columns.Add(new Column<Row> { Title = "I/O", Width = 10, AlignRight = true, Priority = 6, Text = r => r.Gone ? "" : Fmt.Rate(r.P.IoBytesPerSec), Style = (r, s) => s.WithFg(Theme.Teal), Sort = (a, b) => a.P.IoBytesPerSec.CompareTo(b.P.IoBytesPerSec) });
+            _table.Columns.Add(new Column<Row>
+            {
+                Title = "GPU", Width = 6, AlignRight = true, Priority = 2,
+                Text = r => !r.Gone && App.Gpu.TryGetValue(r.P.Id, out var g) ? Fmt.Pct(g.Percent) : "",
+                Style = (r, s) => s.WithFg(App.Gpu.TryGetValue(r.P.Id, out var g) && g.Percent >= 1 ? Theme.Heat(Math.Min(100, g.Percent * 2)) : Theme.FgDim),
+                Sort = (a, b) => GpuOf(a).CompareTo(GpuOf(b)),
+            });
             _table.Columns.Add(new Column<Row> { Title = "Thr", Width = 5, AlignRight = true, Priority = 2, Text = r => r.P.ThreadCount.ToString(), Style = (r, s) => s.WithFg(Theme.FgDim), Sort = (a, b) => a.P.ThreadCount.CompareTo(b.P.ThreadCount) });
             _table.Columns.Add(new Column<Row> { Title = "Handles", Width = 7, AlignRight = true, Priority = 3, Text = r => r.P.HandleCount.ToString("N0"), Style = (r, s) => s.WithFg(Theme.FgDim), Sort = (a, b) => a.P.HandleCount.CompareTo(b.P.HandleCount) });
             _table.Columns.Add(new Column<Row> { Title = "User", Width = 20, Priority = 4, Text = r => ShortUser(r.P.UserName), Style = (r, s) => s.WithFg(Theme.FgDim), Sort = (a, b) => string.Compare(a.P.UserName, b.P.UserName, StringComparison.OrdinalIgnoreCase) });
@@ -61,6 +68,8 @@ namespace PowerProc.Tui
         public override string Title => "Processes";
 
         public override string Hints => "/ filter  Enter details  t tree  <> sort  k kill  s suspend  r resume  p priority  a activity";
+
+        private double GpuOf(Row r) => App.Gpu.TryGetValue(r.P.Id, out var g) ? g.Percent : 0;
 
         private static string ShortUser(string u)
         {

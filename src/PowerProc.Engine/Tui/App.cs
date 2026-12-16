@@ -19,6 +19,10 @@ namespace PowerProc.Tui
         public int? ProcessId { get; set; }
         /// <summary>Activity view: only follow this process (and its children).</summary>
         public int? ActivityProcessId { get; set; }
+        /// <summary>Activity view: replay this saved .etl instead of tracing live.</summary>
+        public string TraceFile { get; set; }
+        /// <summary>Activity view: capture call stacks from the start.</summary>
+        public bool Stacks { get; set; }
     }
 
     internal abstract class View
@@ -44,6 +48,8 @@ namespace PowerProc.Tui
         public string Title;
         public List<(string text, Style style)> Lines = new List<(string, Style)>();
         public Func<ConsoleKeyInfo, bool> OnKey; // return true to close
+        /// <summary>Called every frame while the dialog is open; return true to redraw (e.g. symbols arrived).</summary>
+        public Func<bool> Tick;
         public int Scroll;
         public int Width = 70;
         public string Footer;
@@ -55,6 +61,9 @@ namespace PowerProc.Tui
         internal readonly ProcessProvider Procs = new ProcessProvider();
         internal readonly SystemMonitor Sys = new SystemMonitor();
         internal List<ConnectionInfo> Connections = new List<ConnectionInfo>();
+        internal Dictionary<int, GpuUsage> Gpu = new Dictionary<int, GpuUsage>();
+        private GpuMonitor _gpu;
+        private bool _gpuFailed;
         internal List<ServiceInfo> Services = new List<ServiceInfo>();
         internal readonly PowerProcOptions Options;
         internal readonly bool IsElevated;
@@ -140,6 +149,9 @@ namespace PowerProc.Tui
                     {
                         Thread.Sleep(int.Parse(key.Substring(5)));
                         app.Refresh();
+                        // What the main loop does every frame: views pull in new data, dialogs update.
+                        _ = app.CurrentView.WantsRedraw;
+                        app._dialog?.Tick?.Invoke();
                         continue;
                     }
                     app.HandleKey(ParseKey(key));
@@ -219,6 +231,7 @@ namespace PowerProc.Tui
                         _dirty = true;
                     }
                     if (CurrentView.WantsRedraw) _dirty = true;
+                    if (_dialog?.Tick != null && _dialog.Tick()) _dirty = true;
                     if (_status != null && now > _statusUntil) { _status = null; _dirty = true; }
 
                     int w = Console.WindowWidth, h = Console.WindowHeight;
@@ -240,6 +253,7 @@ namespace PowerProc.Tui
             {
                 foreach (var v in _views) { try { v.Dispose(); } catch { } }
                 try { _details?.Dispose(); } catch { }
+                try { _gpu?.Dispose(); } catch { }
                 Write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
                 Console.TreatControlCAsInput = prevCtrlC;
                 Console.OutputEncoding = prevEncoding;
@@ -280,6 +294,16 @@ namespace PowerProc.Tui
         {
             try { Procs.Refresh(true); } catch (Exception ex) { SetStatus("Snapshot failed: " + ex.Message, Theme.Red); }
             try { Sys.Sample(); } catch { }
+            if (!_gpuFailed)
+            {
+                try
+                {
+                    _gpu ??= new GpuMonitor();
+                    if (!_gpu.Available) _gpuFailed = true;
+                    else Gpu = _gpu.Sample();
+                }
+                catch { _gpuFailed = true; }
+            }
             try
             {
                 var conns = NetworkQuery.GetConnections();
@@ -357,7 +381,7 @@ namespace PowerProc.Tui
             ShowDialog(d);
         }
 
-        internal void Message(string title, IEnumerable<(string, Style)> lines, int width = 80)
+        internal Dialog Message(string title, IEnumerable<(string, Style)> lines, int width = 80)
         {
             var d = new Dialog { Title = title, Footer = "↑↓ scroll · Esc close", Width = width };
             d.Lines.AddRange(lines);
@@ -373,6 +397,7 @@ namespace PowerProc.Tui
                 return true;
             };
             ShowDialog(d);
+            return d;
         }
 
         internal void BeginInput(string prompt, string initial, Action<string> changed, Action<string> done = null)
@@ -577,12 +602,18 @@ namespace PowerProc.Tui
                 ("", s),
                 ("Details", h),
                 ("  ← → / Tab        switch tab      R  reload modules / handles / memory", s),
+                ("  Enter            Threads tab: the thread's call stack (with symbols)", s),
+                ("  X                Handles tab: close the selected handle (asks first)", s),
+                ("  D                write a mini dump of the process (asks first)", s),
                 ("", s),
                 ("Activity", h),
                 ("  Space            pause/resume capture   c  clear   x  failures only", s),
                 ("  f r n p i d      toggle File, Registry, Network, Process, Image, DNS", s),
                 ("  a                follow selected event's process    A  stop following", s),
                 ("  End              jump to newest and follow        Enter  event details", s),
+                ("  k                capture call stacks (shown in event details)", s),
+                ("  S                save the trace to an .etl file (S again to stop)", s),
+                ("  pp -TraceFile x.etl   reopens a saved trace here", s),
                 ("", s),
                 ("Safety", h),
                 ("  Critical Windows processes, security software and credential stores are", s),

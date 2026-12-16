@@ -75,9 +75,10 @@ function Save-Shot([PowerProc.Tui.Canvas] $Canvas, [string] $Name, [string] $Tit
     Write-Host "  $Name.png  ($w x $h)"
 }
 
-function Get-Ui([string] $View, [string[]] $Keys = @(), [int] $Width = 140, [int] $Height = 36, [int] $ProcessId, [int] $ActivityProcessId) {
+function Get-Ui([string] $View, [string[]] $Keys = @(), [int] $Width = 140, [int] $Height = 36, [int] $ProcessId, [int] $ActivityProcessId, [switch] $Stacks) {
     $o = [PowerProc.Tui.PowerProcOptions]::new()
     $o.StartView = $View
+    $o.Stacks = [bool]$Stacks
     if ($ProcessId) { $o.ProcessId = $ProcessId }
     if ($ActivityProcessId) { $o.ActivityProcessId = $ActivityProcessId }
     [PowerProc.Tui.PowerProcApp]::RenderToCanvas($o, $Width, $Height, [string[]]$Keys)
@@ -112,6 +113,13 @@ try {
     if ($isAdmin) {
         if ($gen.HasExited) { $gen = Start-Generator }
         Save-Shot (Get-Ui Activity -ActivityProcessId $gen.Id -Keys 'wait:5000' -Width 160) 'activity' 'pp — live activity (following cmd.exe and its children)'
+        if (-not $Only -or $Only -contains 'activity-stack') {
+            if ($gen.HasExited) { $gen = Start-Generator }
+            # Warm the symbol cache so the dialog shows names, not module+offset.
+            $null = [PowerProc.Symbols.ThreadStacks]::Capture($gen.Id, (Get-Process -Id $gen.Id).Threads[0].Id).Frames.Symbol
+            $keys = @('wait:6000', '/') + @('w', 'i', 'n', '.', 'i', 'n', 'i') + @('Enter', 'Home', 'Down', 'Enter', 'wait:8000')
+            Save-Shot (Get-Ui Activity -ActivityProcessId $gen.Id -Stacks -Keys $keys -Width 150 -Height 44) 'activity-stack' 'pp — an event and the call stack that caused it'
+        }
     }
 
     Write-Host 'Cmdlets:'
@@ -128,6 +136,16 @@ try {
         }
         $summary.Command = 'cmd /c "echo hello> %TEMP%\demo.txt & reg add HKCU\Software\PowerProcDemo ... & curl.exe https://example.com & del ..."'
         Save-Shot (Get-Console 'Trace-PpCommand { cmd /c "..." } -Summary' ($summary | Format-List) 160) 'cmdlet-trace' 'Trace-PpCommand -Summary'
+    }
+
+    if (-not $Only -or $Only -contains 'cmdlet-stack') {
+        $sp = Start-Process "$env:windir\System32\cmd.exe" -ArgumentList '/k' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 800
+            $st = Get-PpThreadStack -Id $sp.Id | Select-Object -First 1
+            Save-Shot (Get-Console 'Get-PpThreadStack -Id $cmd.Id' $st 110) 'cmdlet-stack' 'Get-PpThreadStack'
+        }
+        finally { Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue }
     }
 
     # pk: the inline picker, filled with this machine's real "edge" matches.

@@ -6,8 +6,10 @@
     The staged folder contains only what an installed module needs: manifest, script module, format
     file and the engine DLL. It is what install.ps1, the GitHub release zip and the PowerShell Gallery
     package are made from.
+    With -Exe it also publishes out/exe/pp.exe, the self-contained single-file build (no PowerShell
+    or .NET install needed on the target), for the release's pp.exe asset.
 .EXAMPLE
-    ./tools/Build-Package.ps1
+    ./tools/Build-Package.ps1 -Exe
 .EXAMPLE
     ./tools/Build-Package.ps1 -Publish -ApiKey $key            # PowerShell Gallery (Install-Module PowerProc)
 .EXAMPLE
@@ -16,6 +18,7 @@
 [CmdletBinding()]
 param(
     [switch] $SkipBuild,
+    [switch] $Exe,
     [switch] $Publish,
     [string] $Repository = 'PSGallery',
     [string] $ApiKey
@@ -45,6 +48,13 @@ if (Test-Path $zip) { [IO.File]::Delete($zip) }
 Compress-Archive -Path $stage -DestinationPath $zip
 Write-Host "Staged module : $stage" -ForegroundColor Green
 Write-Host "Release zip   : $zip" -ForegroundColor Green
+
+if ($Exe) {
+    $exeOut = Join-Path $out 'exe'
+    & dotnet publish (Join-Path $root 'src\PowerProc.Cli\PowerProc.Cli.csproj') -c Release -o $exeOut -nologo -v q
+    if ($LASTEXITCODE -ne 0) { throw "Publishing pp.exe failed ($LASTEXITCODE)" }
+    Write-Host "Single file   : $(Join-Path $exeOut 'pp.exe')" -ForegroundColor Green
+}
 
 if ($Publish) {
     $p = @{ Path = $stage; Repository = $Repository }

@@ -153,6 +153,15 @@ namespace PowerProc
         private static readonly ConcurrentDictionary<string, string> Reverse = new ConcurrentDictionary<string, string>();
         private static readonly ConcurrentDictionary<string, byte> Pending = new ConcurrentDictionary<string, byte>();
 
+        /// <summary>Every name learned so far (from DNS events and reverse lookups), by IP address.</summary>
+        public static Dictionary<string, string> Export()
+        {
+            var d = new Dictionary<string, string>();
+            foreach (var kv in Reverse) if (kv.Value.Length > 0) d[kv.Key] = kv.Value;
+            foreach (var kv in Observed) d[kv.Key] = kv.Value;
+            return d;
+        }
+
         public static void Observe(string ip, string name)
         {
             if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(name)) return;

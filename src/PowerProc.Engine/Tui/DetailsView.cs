@@ -1,13 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
+using PowerProc.Symbols;
+using PowerProc.Tracing;
 
 namespace PowerProc.Tui
 {
     /// <summary>System Informer-style process properties, with tabs.</summary>
     internal sealed class DetailsView : View
     {
-        private static readonly string[] Tabs = { "General", "Threads", "Modules", "Handles", "Memory", "Network", "Token" };
+        private static readonly string[] Tabs = { "General", "Threads", "Modules", "Handles", "Memory", "Network", "Token", "Environment", ".NET" };
 
         private readonly int _pid;
         private readonly string _key;
@@ -30,6 +33,16 @@ namespace PowerProc.Tui
         private string _loadError;
         private string _handleFilter = "";
         private int _scrollGeneral;
+        private readonly Table<EnvironmentVariable> _env = new Table<EnvironmentVariable>();
+        private readonly Table<DotNetAssembly> _asm = new Table<DotNetAssembly>();
+        private volatile List<DotNetAssembly> _asmList;
+        private volatile string _asmStatus;
+        private volatile bool _asmChanged;
+        // General tab extras, computed in the background on first view
+        private volatile string _jobText, _autostartText, _runtimeText;
+        private volatile bool _extrasChanged;
+        private bool _extrasStarted;
+        private long _nextSymbolRefresh;
 
         public DetailsView(PowerProcApp app, ProcessInfo p) : base(app)
         {
@@ -79,11 +92,76 @@ namespace PowerProc.Tui
             _token.Columns.Add(new Column<(string, string, string)> { Title = "Kind", Width = 10, Text = t => t.Item1, Style = (t, s) => s.WithFg(Theme.FgDim) });
             _token.Columns.Add(new Column<(string, string, string)> { Title = "Name", Flex = true, Width = 40, Text = t => t.Item2 });
             _token.Columns.Add(new Column<(string, string, string)> { Title = "Flags", Width = 34, Text = t => t.Item3, Style = (t, s) => s.WithFg(t.Item3.Contains("Enabled") ? Theme.Green : Theme.FgDim) });
+
+            _env.Columns.Add(new Column<EnvironmentVariable> { Title = "Name", Width = 28, Text = v => v.Name, Style = (v, s) => s.WithFg(Theme.Accent), Sort = (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase) });
+            _env.Columns.Add(new Column<EnvironmentVariable> { Title = "Value", Flex = true, Width = 60, Text = v => v.Value });
+            _env.SortColumn = 0;
+            _env.SortDescending = false;
+
+            _asm.Columns.Add(new Column<DotNetAssembly> { Title = "Assembly", Width = 34, Text = a => a.Name, Style = (a, s) => s.WithFg(a.IsDynamic ? Theme.Yellow : Theme.Fg), Sort = (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase) });
+            _asm.Columns.Add(new Column<DotNetAssembly> { Title = "Flags", Width = 16, Priority = 2, Text = a => a.Flags, Style = (a, s) => s.WithFg(Theme.FgDim) });
+            _asm.Columns.Add(new Column<DotNetAssembly> { Title = "App domain", Width = 14, Priority = 1, Text = a => a.AppDomain, Style = (a, s) => s.WithFg(Theme.FgDim) });
+            _asm.Columns.Add(new Column<DotNetAssembly> { Title = "Path", Flex = true, Width = 40, Text = a => a.Path ?? (a.IsDynamic ? "(dynamic, in memory)" : "(in memory)"), Style = (a, s) => s.WithFg(a.Path == null ? Theme.Yellow : Theme.FgDim) });
+            _asm.SortColumn = 0;
+            _asm.SortDescending = false;
+        }
+
+        public override bool WantsRedraw
+        {
+            get
+            {
+                bool r = false;
+                if (_asmChanged) { _asmChanged = false; if (_asmList != null) SortInto(_asm, _asmList); r = true; }
+                if (_extrasChanged) { _extrasChanged = false; r = true; }
+                if (_tab == 1 && Environment.TickCount64 >= _nextSymbolRefresh)
+                {
+                    // Thread start addresses gain function names as their PDBs finish downloading.
+                    _nextSymbolRefresh = Environment.TickCount64 + 500;
+                    if (_threads.Rows != null && _threads.Rows.Any(t => t.StartSymbol != null && !t.StartSymbol.Contains('!')) && SymbolStore.PendingDownloads == 0)
+                    {
+                        RefreshThreads();
+                        r = true;
+                    }
+                }
+                return r;
+            }
+        }
+
+        private void StartExtras()
+        {
+            if (_extrasStarted || _blocked != null) return;
+            _extrasStarted = true;
+            int pid = _pid;
+            string path = _p.Path;
+            Task.Run(() =>
+            {
+                try
+                {
+                    if (DotNetAssemblies.IsDotNet(pid, out var rt)) _runtimeText = rt;
+                    _extrasChanged = true;
+                }
+                catch { }
+                try
+                {
+                    var j = JobQuery.IsInJob(pid) == true ? JobQuery.Get(pid) : null;
+                    _jobText = j == null ? "none" : $"{j.Name ?? "unnamed"} · {j.ActiveProcesses} process(es) · limits: {j.Limits ?? "?"}";
+                    _extrasChanged = true;
+                }
+                catch { _jobText = null; }
+                try
+                {
+                    var auto = Autostart.ForImage(path);
+                    _autostartText = auto.Count == 0 ? "not started automatically" : string.Join("; ", auto.Select(a => $"{a.Category} {a.Name}{(a.Enabled ? "" : " (disabled)")}"));
+                    _extrasChanged = true;
+                }
+                catch { }
+            });
         }
 
         public override string Title => $"{_p.Name} ({_pid}){(_exited ? " — exited" : "")}";
 
-        public override string Hints => "←→ tabs  Esc back  k kill  s suspend  r resume  p priority  a activity  R reload" + (_tab == 3 ? "  / filter" : "");
+        public override string Hints => "←→ tabs  Esc back  k kill  s suspend  r resume  p priority  a activity  D dump  R reload"
+            + (_tab == 1 ? "  Enter stack" : "") + (_tab == 3 ? "  / filter  X close handle" : "");
 
         private static int TypeColor(string t) => t switch
         {
@@ -105,7 +183,11 @@ namespace PowerProc.Tui
             return Theme.FgDim;
         }
 
-        public override void OnShow() => LoadTab();
+        public override void OnShow()
+        {
+            LoadTab();
+            StartExtras();
+        }
 
         public override void OnRefresh()
         {
@@ -125,7 +207,7 @@ namespace PowerProc.Tui
         private void RefreshThreads()
         {
             var list = _p.Threads.ToList();
-            foreach (var t in list) t.StartSymbol = ProcessMemory.ResolveAddress(t.Win32StartAddress, _moduleList);
+            foreach (var t in list) t.StartSymbol = SymbolResolver.Describe(t.Win32StartAddress, _moduleList, false);
             var sel = _threads.SelectedItem?.Id;
             var cmp = _threads.CurrentComparison;
             if (cmp != null) list.Sort(cmp);
@@ -185,6 +267,32 @@ namespace PowerProc.Tui
                         _token.Rows = rows;
                         break;
                     }
+                    case 7:
+                        if (_blocked != null) { _loadError = _blocked; break; }
+                        SortInto(_env, ProcessEnvironment.Get(_pid));
+                        break;
+                    case 8:
+                        if (_blocked != null) { _loadError = _blocked; break; }
+                        if (_asmList != null && !reload) break;
+                        _asmStatus = "Asking the .NET runtime for its assemblies…";
+                        int pid = _pid;
+                        bool elevated = App.IsElevated;
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                if (!DotNetAssemblies.IsDotNet(pid, out _)) { _asmStatus = "Not a .NET process (no runtime loaded)."; _asmList = new List<DotNetAssembly>(); }
+                                else
+                                {
+                                    var list = DotNetAssemblies.Get(pid, elevated, 5000);
+                                    _asmStatus = list.Count == 0 ? "The runtime reported no assemblies." : null;
+                                    _asmList = list;
+                                }
+                            }
+                            catch (Exception ex) { _asmStatus = ex.Message; _asmList = new List<DotNetAssembly>(); }
+                            _asmChanged = true;
+                        });
+                        break;
                 }
             }
             catch (Exception ex)
@@ -212,7 +320,7 @@ namespace PowerProc.Tui
 
         private object CurrentTable => _tab switch
         {
-            1 => _threads, 2 => _modules, 3 => _handles, 4 => _memory, 5 => _net, 6 => _token, _ => null,
+            1 => _threads, 2 => _modules, 3 => _handles, 4 => _memory, 5 => _net, 6 => _token, 7 => _env, 8 => _asm, _ => null,
         };
 
         public override bool HandleKey(ConsoleKeyInfo k)
@@ -241,9 +349,12 @@ namespace PowerProc.Tui
                 Table<MemoryRegion> t => t.HandleKey(k, PageSize),
                 Table<ConnectionInfo> t => t.HandleKey(k, PageSize),
                 Table<(string, string, string)> t => t.HandleKey(k, PageSize),
+                Table<EnvironmentVariable> t => t.HandleKey(k, PageSize),
+                Table<DotNetAssembly> t => t.HandleKey(k, PageSize),
                 _ => false,
             };
             if (moved) return true;
+            if (k.Key == ConsoleKey.Enter && _tab == 1) { ShowThreadStack(_threads.SelectedItem); return true; }
             if (_tab == 0)
             {
                 if (k.Key == ConsoleKey.DownArrow) { _scrollGeneral++; return true; }
@@ -258,6 +369,10 @@ namespace PowerProc.Tui
                 case 'r': App.ResumeProcess(live); return true;
                 case 'p': App.ChoosePriority(live); return true;
                 case 'R': LoadTab(true); App.SetStatus("Reloaded"); return true;
+                case 'D': DumpProcess(live); return true;
+                case 'X':
+                    if (_tab == 3) CloseHandle(_handles.SelectedItem);
+                    return true;
                 case 'a':
                     App.ActivityView.FollowProcess(_pid, true);
                     App.SwitchTo(App.ActivityView);
@@ -269,13 +384,83 @@ namespace PowerProc.Tui
                 case '>': case '.': CycleSort(1); return true;
                 case 'o': ReverseSort(); return true;
             }
-            if (k.KeyChar >= '1' && k.KeyChar <= '7' && (k.Modifiers & ConsoleModifiers.Alt) != 0)
+            if (k.KeyChar >= '1' && k.KeyChar <= '9' && (k.Modifiers & ConsoleModifiers.Alt) != 0)
             {
                 _tab = k.KeyChar - '1';
                 LoadTab();
                 return true;
             }
             return false;
+        }
+
+        private void ShowThreadStack(ThreadInfo t)
+        {
+            if (t == null || _exited) return;
+            ThreadStack st;
+            try { st = ThreadStacks.Capture(_pid, t.Id); }
+            catch (Exception ex) { App.SetStatus(ex.Message, Theme.Red, 6000); return; }
+            var head = new Style(Theme.Accent, Theme.Panel, Attr.Bold);
+            List<(string, Style)> Build(out bool pending)
+            {
+                pending = false;
+                var lines = new List<(string, Style)>();
+                var rows = new List<(string, Style)>();
+                foreach (var f in st.Frames)
+                {
+                    if (!f.Resolve(false)) pending = true;
+                    rows.Add(($"  {f.Index,3}  {f.Text}", new Style(f.Module == null ? Theme.FgDim : Theme.Fg, Theme.Panel)));
+                }
+                string note = pending ? $"  (downloading symbols… {SymbolStore.PendingDownloads} left)" : "";
+                lines.Add(($"{st.Frames.Length} user-mode frames{(st.Wow64 ? " (32-bit)" : "")}, innermost first · state {t.StateText}{note}", head));
+                lines.AddRange(rows);
+                if (st.Frames.Length == 0) lines.Add(("  (no frames: the thread may be in a state that can't be unwound)", new Style(Theme.FgDim, Theme.Panel)));
+                return lines;
+            }
+            var d = App.Message($"Thread {t.Id} — {_p.Name} ({_pid})", Build(out bool waiting), 100);
+            if (!waiting) return;
+            long next = 0;
+            d.Tick = () =>
+            {
+                long now = Environment.TickCount64;
+                if (now < next || !waiting) return false;
+                next = now + 250;
+                var lines = Build(out waiting);
+                d.Lines.Clear();
+                d.Lines.AddRange(lines);
+                return true;
+            };
+        }
+
+        private void CloseHandle(HandleInfo h)
+        {
+            if (h == null || _exited) return;
+            string reason = ProcessGuard.GetBlockReason(_pid, GuardAction.CloseHandle, _p);
+            if (reason != null) { App.SetStatus("Blocked: " + reason, Theme.Red, 6000); return; }
+            string what = $"{h.Type} handle {h.HandleHex}" + (h.Name != null ? $" ({h.Name})" : "");
+            App.Confirm("Close handle", $"Close {what} in {_p.Name} ({_pid})? The program may misbehave if it still uses it.", () =>
+            {
+                var r = HandleCloser.Close(_pid, h.Handle, h.Object, h.Type);
+                App.SetStatus(r.Success ? r.Message : r.Message, r.Success ? Theme.Green : Theme.Red, 6000);
+                if (r.Success) LoadTab(true);
+            }, Theme.Red);
+        }
+
+        private void DumpProcess(ProcessInfo p)
+        {
+            if (p == null) return;
+            string reason = ProcessGuard.GetBlockReason(p.Id, GuardAction.Dump, p);
+            if (reason != null) { App.SetStatus("Blocked: " + reason, Theme.Red, 6000); return; }
+            string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "PowerProc", "Dumps");
+            string file = System.IO.Path.Combine(dir, $"{System.IO.Path.GetFileNameWithoutExtension(p.Name)}_{p.Id}_{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
+            App.Confirm("Mini dump", $"Write a mini dump of {p.Name} ({p.Id}) to {file}?", () =>
+            {
+                try
+                {
+                    var fi = ProcessDump.Write(p.Id, file, DumpKind.Mini, p.StartTime);
+                    App.SetStatus($"Dump written: {fi.FullName} ({Fmt.Bytes(fi.Length)})", Theme.Green, 10000);
+                }
+                catch (Exception ex) { App.SetStatus(ex.Message, Theme.Red, 8000); }
+            });
         }
 
         private void CycleSort(int d)
@@ -338,6 +523,11 @@ namespace PowerProc.Tui
                 }
                 case 5: _net.Draw(c, body); break;
                 case 6: _token.Draw(c, body); break;
+                case 7: _env.Draw(c, body); break;
+                case 8:
+                    if (_asmStatus != null) c.Text(2, body.Y + (_asm.Rows?.Count > 0 ? body.H - 1 : 1), _asmStatus, Theme.Dim, r.W - 4);
+                    if (_asm.Rows?.Count > 0) _asm.Draw(c, body);
+                    break;
             }
         }
 
@@ -375,6 +565,11 @@ namespace PowerProc.Tui
                 ("I/O rate", $"{Fmt.Rate(p.IoBytesPerSec)}", Theme.Teal),
                 ("Threads", $"{p.ThreadCount}", Theme.Fg),
                 ("Handles", $"{p.HandleCount:N0}", Theme.Fg),
+                ("GPU", App.Gpu.TryGetValue(p.Id, out var gpu) ? $"{gpu.Percent:0.0}% {gpu.Engine}   dedicated {Fmt.Bytes(gpu.DedicatedBytes)}   shared {Fmt.Bytes(gpu.SharedBytes)}" : null, Theme.Fg),
+                ("", "", 0),
+                (".NET", _runtimeText, Theme.Accent),
+                ("Job", _jobText, Theme.FgDim),
+                ("Autostart", _autostartText ?? (_blocked == null ? "…" : null), _autostartText != null && !_autostartText.StartsWith("not") ? Theme.Yellow : Theme.FgDim),
             };
             if (_blocked != null) lines.Insert(0, ("Note", _blocked, Theme.Yellow));
 

@@ -23,6 +23,8 @@ namespace PowerProc.Tracing
         public int ProcessId { get; internal set; }
         public int ThreadId { get; internal set; }
         public string ProcessName { get; set; }
+        /// <summary>Return addresses captured by ETW with the event (innermost first), when stacks were enabled.</summary>
+        public ulong[] Stack { get; internal set; }
 
         internal EventSchema Schema;
         internal object[] Values;
@@ -121,6 +123,7 @@ namespace PowerProc.Tracing
                 ProcessId = h.ProcessId,
                 ThreadId = h.ThreadId,
             };
+            if (r->ExtendedDataCount > 0) ev.Stack = ReadStack(r);
 
             if ((h.Flags & Etw.EVENT_HEADER_FLAG_STRING_ONLY) != 0)
             {
@@ -472,6 +475,33 @@ namespace PowerProc.Tracing
             if (family == 2 && n >= 8) return new IPEndPoint(new IPAddress(*(uint*)(p + 4)), port);
             if (family == 23 && n >= 24) return new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(p + 8, 16)), port);
             return new ReadOnlySpan<byte>(p, n).ToArray();
+        }
+
+        /// <summary>The call stack ETW attached to the event (EVENT_ENABLE_PROPERTY_STACK_TRACE), or null.</summary>
+        internal static ulong[] ReadStack(EVENT_RECORD* r)
+        {
+            var items = (EVENT_HEADER_EXTENDED_DATA_ITEM*)r->ExtendedData;
+            for (int i = 0; i < r->ExtendedDataCount; i++)
+            {
+                var it = items[i];
+                if (it.ExtType == Etw.EVENT_HEADER_EXT_TYPE_STACK_TRACE64 && it.DataSize > 8)
+                {
+                    int n = (it.DataSize - 8) / 8; // ULONG64 MatchId, then the addresses
+                    var frames = new ulong[n];
+                    ulong* a = (ulong*)(it.DataPtr + 8);
+                    for (int j = 0; j < n; j++) frames[j] = a[j];
+                    return frames;
+                }
+                if (it.ExtType == Etw.EVENT_HEADER_EXT_TYPE_STACK_TRACE32 && it.DataSize > 8)
+                {
+                    int n = (it.DataSize - 8) / 4;
+                    var frames = new ulong[n];
+                    uint* a = (uint*)(it.DataPtr + 8);
+                    for (int j = 0; j < n; j++) frames[j] = a[j];
+                    return frames;
+                }
+            }
+            return null;
         }
 
         public static string FormatValue(object v) => v switch

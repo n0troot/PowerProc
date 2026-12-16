@@ -2,7 +2,7 @@
 
 **Deep process inspection and live system activity tracing, living in the PowerShell console.**
 
-PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documented Windows APIs only: no drivers, no services, no third-party dependencies. It gives you three things:
+PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documented Windows APIs only: no drivers, no services, no third-party dependencies. It gives you:
 
 - **Inspection in the spirit of [System Informer](https://github.com/winsiderss/systeminformer):**
   - processes, threads, modules, handles, memory regions and tokens
@@ -12,8 +12,13 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
   - file, registry, network, DNS, process and image-load events from kernel ETW providers
   - each event has an operation, path, NT status result, detail and duration
   - plus `Trace-PpCommand { … }` to see what a command touched
+  - **call stacks** on events, kernel and user mode, resolved to function names with symbols from the Microsoft symbol server
+  - **save traces to .etl and reopen them** later, on this machine or another, through the same decoder
+  - **boot tracing**, opt-in and self-removing
+- **Debugger-grade extras:** on-demand thread stacks, memory dumps, closing a handle in another process, environment variables, job objects, strings, .NET assemblies, autostart locations, GPU usage and a VirusTotal hash lookup.
 - **A full-screen live task manager** (`pp`): a process tree, services, network, a live activity view and system graphs, all keyboard-driven.
 - **Kill by pattern** (`pk edge`): a regex search with a small inline picker to choose what to kill, tree and all.
+- **`pp.exe`**: the live UI and the core commands as one self-contained file, for cmd and machines without PowerShell 7.
 
 ![pp: process tree](docs/screenshots/processes.png)
 
@@ -33,7 +38,12 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
   - [Process actions](#process-actions)
   - [Activity tracing](#activity-tracing)
   - [Tracing a command](#tracing-a-command)
+  - [Call stacks and symbols](#call-stacks-and-symbols)
+  - [Saving and reopening traces](#saving-and-reopening-traces)
+  - [Boot tracing](#boot-tracing)
+  - [Deep inspection](#deep-inspection)
   - [Generic ETW](#generic-etw)
+- [pp.exe (no PowerShell needed)](#ppexe-no-powershell-needed)
 - [Activity event reference](#activity-event-reference)
 - [Safety model](#safety-model)
 - [How it works](#how-it-works)
@@ -49,9 +59,9 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 | | |
 |---|---|
 | **Processes** | CPU %, private bytes, working set, I/O rates, threads, handles, user, integrity level, elevation, PPL protection, architecture, command line, hosted services, suspended state; parent/child tree with PID-reuse detection |
-| **Threads** | Per-thread CPU %, state and wait reason, context switches/s, start address resolved to `module+0xoffset` |
+| **Threads** | Per-thread CPU %, state and wait reason, context switches/s, start address resolved to `module!function`; the full user-mode call stack of any thread on demand |
 | **Modules** | Loaded DLLs with version info and optional Authenticode verification (`-UnsignedOnly`) |
-| **Handles** | Every open handle with its name (file paths, `HKLM\…` keys, target processes and threads, sections, events…); find who has a file or key open |
+| **Handles** | Every open handle with its name (file paths, `HKLM\…` keys, target processes and threads, sections, events…); find who has a file or key open, and close it |
 | **Memory** | Full virtual memory map with protection, type and mapped file; spot private executable or RWX memory |
 | **Tokens** | User, SID, integrity, elevation type, groups and privileges |
 | **Network** | TCP/UDP endpoints with owning process; remote host names from observed DNS answers or reverse lookup |
@@ -60,6 +70,13 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 | **Actions** | Kill (and kill tree), suspend and resume, priority, affinity, guarded against hurting Windows; `pk` finds processes by regex and lets you pick what to kill |
 | **Activity tracing** | File, registry, network, DNS, process and image events with results, durations, command lines and child-process following |
 | **Command tracing** | Run anything and get a summary of the files, registry keys, processes, connections and DNS names it touched |
+| **Call stacks** | Kernel and user stacks captured by ETW with the interesting events (stack walks are filtered to chosen event IDs), named with DbgHelp and PDBs from the Microsoft symbol server |
+| **Saved traces** | Write `.etl` files plus a metadata file with the state at start (open files and keys, module lists, PDB signatures), reopen them in the UI or with `Read-PpTrace` |
+| **Boot tracing** | One-shot ETW AutoLogger: record the next boot, collected and removed automatically afterwards |
+| **More per-process detail** | Environment variables, job object and limits, .NET assemblies and app domains, autostart entries that launch it, GPU utilization and memory, strings in the image or in memory |
+| **Dumps** | Mini or full memory dumps (MiniDumpWriteDump), behind the same guard as everything else |
+| **VirusTotal** | Opt-in, hash-only lookup: files are never uploaded |
+| **Registry values** | A `RegSetValue` without data in the event is read back right after it, labelled "read after write" |
 | **Generic ETW** | Decode events from any manifest, MOF or TraceLogging provider; list providers and running trace sessions |
 
 ## Requirements
@@ -69,6 +86,7 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 - **Administrator** rights for activity tracing (`Watch-PpActivity`, `Trace-PpCommand`, `Watch-PpEtwEvent` and the Activity view), because ETW kernel providers need elevation. Everything else works unelevated; you just see less detail about other users' and system processes.
 - For the live UI, a terminal with 24-bit color and Unicode, such as Windows Terminal
 - To build from source: the .NET SDK 8 or later
+- `pp.exe` needs nothing at all: it carries its own .NET runtime
 
 ## Installation
 
@@ -79,6 +97,8 @@ PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documen
 ```
 
 This downloads the latest release and installs it into your PowerShell module path, versioned as `PowerProc\<version>`. Commands and aliases (`pp`, `pk`, `ppps`, `pptree`, `ppwatch`) then **auto-load in every session**, with no `Import-Module` and no profile edits.
+
+It also installs **`pp.exe`** into `%LOCALAPPDATA%\Programs\PowerProc` (`%ProgramFiles%\PowerProc` with `-Scope AllUsers`) and **asks whether to add it to your PATH**, so `pp` works in cmd and other shells too. Skip the question with `-AddToPath` or `-NoPath`, or leave the exe out with `-NoExe`. Inside PowerShell, the module's `pp` alias takes precedence over `pp.exe`.
 
 To install for all users (into `$env:ProgramFiles\PowerShell\Modules`), run it from an elevated shell:
 
@@ -115,7 +135,7 @@ Install-PSResource PowerProc      # or: Install-Module PowerProc -Scope CurrentU
 ### Uninstall
 
 ```powershell
-./install.ps1 -Uninstall                     # or -Scope AllUsers -Uninstall
+./install.ps1 -Uninstall                     # module, pp.exe and its PATH entry; or -Scope AllUsers -Uninstall
 # from the web:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/n0troot/PowerProc/main/install.ps1))) -Uninstall
 ```
@@ -135,6 +155,12 @@ Get-PpConnection -State Established -ResolveHostName
 
 Watch-PpActivity -ProcessName notepad         # live activity of one app (admin)
 Trace-PpCommand { winget install jq } -Summary   # what did that install touch? (admin)
+
+Watch-PpActivity -ProcessName myapp -Stack -OutFile C:\traces\myapp.etl   # with call stacks, saved (admin)
+pp -TraceFile C:\traces\myapp.etl             # reopen it later, anywhere (no admin needed)
+Get-PpThreadStack -Id 1234                    # where is every thread of that process right now?
+Find-PpHandle C:\temp\report.xlsx | Close-PpHandle   # unlock the file (asks first)
+Get-PpAutostart -Id (Get-Process teams).Id    # what starts this at logon?
 ```
 
 ---
@@ -146,7 +172,10 @@ Trace-PpCommand { winget install jq } -Summary   # what did that install touch? 
 ```powershell
 Show-PowerProc [-View Processes|Services|Network|Activity|System] [-RefreshInterval <ms>]
                  [-Filter <text>] [-Id <pid>] [-Flat] [-ActivityProcessId <pid>]
+                 [-Stack] [-TraceFile <trace.etl>]
 ```
+
+`-TraceFile` opens a saved trace in the Activity view instead of tracing live (no elevation needed). `-Stack` starts the Activity view with call stacks on.
 
 ### Processes
 
@@ -199,10 +228,10 @@ In the Network view, new connections flash green, closed ones linger in red for 
 |---|---|
 | Everywhere | `1`–`5` / `Tab` switch view · `Enter` process details · `/` filter · `Esc` back or clear filter · `Space` pause refresh · `[` `]` slower/faster refresh · `F5` refresh now · `F1` / `?` help · `q` / `Ctrl+C` quit |
 | Processes | `t` tree/flat · `←` `→` collapse/expand (or jump to parent) · `-` `+` collapse/expand all · `<` `>` sort column · `o` reverse sort · `u` only my processes · `k` kill · `K` kill tree · `Del` kill · `s` suspend · `r` resume · `p` priority · `a` watch activity |
-| Details | `←` `→` / `Tab` switch tab · `<` `>` `o` sort · `R` reload modules/handles/memory · `/` filter handles · `k` `K` `s` `r` `p` `a` as above · `Esc` back |
+| Details | `←` `→` / `Tab` switch tab (General, Threads, Modules, Handles, Memory, Network, Token, Environment, .NET) · `Enter` on a thread: its call stack · `X` close the selected handle · `D` mini dump · `<` `>` `o` sort · `R` reload · `/` filter handles · `k` `K` `s` `r` `p` `a` as above · `Esc` back |
 | Services | `g` running only · `Enter` host process · `<` `>` `o` sort |
 | Network | `l` hide listeners and UDP · `Enter` owning process · `<` `>` `o` sort |
-| Activity | `Space` pause/resume capture · `f` `r` `n` `p` `i` `d` toggle File/Registry/Network/Process/Image/DNS · `x` failures only · `a` follow the selected event's process (and children) · `A` follow all processes · `c` clear · `End` / `g` follow newest · `Enter` event details |
+| Activity | `Space` pause/resume capture · `f` `r` `n` `p` `i` `d` toggle File/Registry/Network/Process/Image/DNS · `x` failures only · `a` follow the selected event's process (and children) · `A` follow all processes · `k` call stacks on/off · `S` start/stop saving to an `.etl` (in `Documents\PowerProc`) · `c` clear · `End` / `g` follow newest · `Enter` event details, with the call stack |
 
 Every kill and suspend asks for confirmation. Protected processes are refused with the reason shown in the status bar.
 
@@ -230,8 +259,21 @@ All commands have comment-based help with examples: `Get-Help <command> -Example
 | `Stop-PpProcessMatch` | `pk`, `Process-Kill` | Find by regex, pick from an inline list, kill the tree |
 | `Suspend-PpProcess` / `Resume-PpProcess` | | Freeze/thaw |
 | `Set-PpProcessPriority` / `Set-PpProcessAffinity` | | Priority class, CPU affinity |
-| `Watch-PpActivity` | `ppwatch` | Live activity event stream (admin) |
+| `Watch-PpActivity` | `ppwatch` | Live activity event stream, optional stacks and `.etl` output (admin) |
 | `Trace-PpCommand` | | Record what a command does (admin) |
+| `Read-PpTrace` | | Replay a saved `.etl` through the same decoder and filters |
+| `Enable-PpBootTrace` / `Disable-PpBootTrace` / `Get-PpBootTrace` | | Record the next boot (admin) |
+| `Get-PpThreadStack` | | User-mode call stacks of threads, with symbols |
+| `Save-PpProcessDump` | | Mini or full memory dump |
+| `Close-PpHandle` | | Close a handle inside another process |
+| `Get-PpEnvironment` | | Another process's environment variables |
+| `Get-PpJob` | | The job object a process is in: limits, accounting, members |
+| `Get-PpString` | | Strings in a file, an image or process memory |
+| `Get-PpDotNetAssembly` | | .NET assemblies and app domains of a process |
+| `Get-PpAutostart` | | Autostart locations, or the ones that start a process |
+| `Get-PpGpuUsage` | | GPU utilization and memory per process |
+| `Get-PpVirusTotal` | | Opt-in VirusTotal lookup by SHA-256 (never uploads) |
+| `Set-PpSymbolOption` / `Get-PpSymbolOption` | | Symbol download policy, servers and cache |
 | `Watch-PpEtwEvent` | | Decode any ETW provider (admin) |
 | `Get-PpEtwProvider` | | List ETW providers |
 | `Get-PpTraceSession` / `Clear-PpTraceSession` | | List ETW sessions / stop leftover PowerProc sessions |
@@ -406,7 +448,77 @@ Trace-PpCommand -FilePath msiexec.exe -ArgumentList '/i', 'tool.msi', '/qn' -Sum
 (Trace-PpCommand { ./build.cmd }) | Where-Object IsFailure | Group-Object Result
 ```
 
-Work done inside PowerShell itself isn't attributed. Run external programs, or use `Start-Process`, inside the script block.
+Work done inside PowerShell itself isn't attributed. Run external programs, or use `Start-Process`, inside the script block. `Trace-PpCommand` takes `-Stack`, `-AllStacks` and `-OutFile` like `Watch-PpActivity`.
+
+### Call stacks and symbols
+
+```powershell
+Watch-PpActivity … -Stack        # stacks on the interesting events
+Watch-PpActivity … -AllStacks    # stacks on every event (expensive; filter narrowly)
+Get-PpThreadStack [-Id] <pid> [[-ThreadId] <int[]>]
+Set-PpSymbolOption [-Download None|Microsoft|All] [-CachePath <dir>] [-Server <url[]>]
+```
+
+With `-Stack`, ETW walks the stack of the thread that caused the event, at the moment it happened, down into the kernel. Stack walks aren't free, so they're limited to the events worth explaining: process and thread start, image load, file create/write/set-information/delete/rename, registry create/set/delete, TCP connect/accept. Each event's `Stack` property lists `StackFrame`s, innermost first, already trimmed of ETW's own stack-walk frames:
+
+```powershell
+$e = Watch-PpActivity -ProcessName myapp -Kind File -Stack | Where-Object Operation -eq WriteFile | Select-Object -First 1
+$e.Stack          # #  Mode    Address             Symbol
+                  # 0  kernel  0xfffff8061b2c…     ntoskrnl!NtWriteFile+0x…
+                  # 4  user    0x7ffc4e3a…         KERNELBASE!WriteFile+0x…
+                  # 5  user    0x7ff6…             myapp!SaveSettings+0x…
+```
+
+![pp: an event and its call stack](docs/screenshots/activity-stack.png)
+
+Addresses become function names through DbgHelp. Module lists come from the kernel's image rundown (every module loaded in every process when the trace starts) and image-load events, so stacks resolve even for processes that have already exited. PDBs are downloaded from the Microsoft public symbol server into `%LOCALAPPDATA%\PowerProc\Symbols` (the standard symbol-store layout, shareable with debuggers). **By default only Windows and other Microsoft modules are looked up**, so the names of your other software never leave the machine; `Set-PpSymbolOption -Download All` or `None` changes that, and `_NT_SYMBOL_PATH` (`srv*cache*url`) adds your own servers and caches. Modules without a PDB show their nearest export, or `module+0xoffset`.
+
+![Get-PpThreadStack](docs/screenshots/cmdlet-stack.png)
+
+`Get-PpThreadStack` captures a live thread's stack on demand: the thread is suspended for the moment it takes to read its registers and stack, unwound with StackWalk64 using the modules' unwind data, and resumed. 64-bit and 32-bit (WOW64) processes are supported; kernel frames would need a driver. In the UI, press `Enter` on a thread in the Threads tab. Thread start addresses everywhere also get function names now.
+
+### Saving and reopening traces
+
+```powershell
+Watch-PpActivity … -OutFile <path.etl> [-MaxFileMB 4096]
+Trace-PpCommand … -OutFile <path.etl>
+Read-PpTrace [-Path] <path.etl> [-ProcessName …] [-Kind …] [-EventPath …] [-Operation …] [-FailuresOnly] …
+pp -TraceFile <path.etl>
+```
+
+The trace session writes every raw event the kernel providers deliver to the `.etl`, not only those that pass your filter, so a replay can look at it differently. Next to it goes `name.ppmeta.json` with what an `.etl` can't carry: names of files, keys and processes that were already open when tracing started, the module lists of running processes, the PDB signature of every module (so stacks resolve on another machine, with symbols fetched by signature), learned host names and the drive-letter map. Replaying needs no elevation, and events come through the same decoder, filters and stack resolution as a live trace. In the UI, `S` in the Activity view starts and stops saving.
+
+### Boot tracing
+
+```powershell
+Enable-PpBootTrace [-Path <file.etl>] [-Kind Process,Image,File,Network] [-Stack] [-MaxFileMB 1024]
+Get-PpBootTrace
+Disable-PpBootTrace
+```
+
+This is the **only PowerProc command that changes system configuration**, so it is explicit (`ConfirmImpact = High`) and removes itself. It writes one ETW AutoLogger key (`HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\PowerProcBoot`) that makes Windows start a trace session during the next boot. After you log back in, the first elevated `Import-Module PowerProc` (or `Disable-PpBootTrace`) stops the session, deletes the key, and tells you where the trace is; open it with `pp -TraceFile`. The file is capped at `-MaxFileMB` (logging stops there), and file events are limited to creates, deletes and renames because boot is busy. AutoLogger sessions start after the kernel's boot-start drivers, so the very first moments of boot aren't covered. Endpoint security software may report the new AutoLogger.
+
+### Deep inspection
+
+```powershell
+Save-PpProcessDump [-Id] <pid> [[-Path] <file.dmp>] [-Kind Mini|Full]
+Close-PpHandle [-ProcessId] <pid> [-Handle] <uint64>      # or pipe Get-PpHandle / Find-PpHandle into it
+Get-PpEnvironment [-Id] <pid[]> [[-Name] <wildcard>]
+Get-PpJob [-Id] <pid[]>
+Get-PpString -Path <file> | -Id <pid> [-Memory] [-MinLength 6] [-Encoding ASCII|Unicode]
+Get-PpDotNetAssembly [-Id] <pid[]>
+Get-PpAutostart [-Id <pid> | -Path <exe>] [-Category …]
+Get-PpGpuUsage [-Id <pid[]>] [-SampleMilliseconds 1000]
+Get-PpVirusTotal [-Id] <pid[]> | -Path <file[]> [-ApiKey <key>]
+```
+
+- **Dumps** use MiniDumpWriteDump. `Mini` has threads, stacks, modules and handles; `Full` adds all of the process's memory. A dump holds whatever was in memory (documents, tokens, passwords), so treat the file accordingly. Never allowed for security products, credential stores, critical Windows processes, this shell, or a process hosting it.
+- **Closing a handle** (the "file is locked" fix) uses DuplicateHandle with DUPLICATE_CLOSE_SOURCE. The handle is re-identified first, by object address and type, so a handle value reused since you listed it is never closed. Protected handles are refused, and it always asks first (`ConfirmImpact = High`). A program that still uses the handle may misbehave.
+- **Environment** is read from the target's PEB. **Jobs** are found by checking the system's job handles with query-only access, since Windows has no "which job is this process in" call; you get the innermost job's limits, accounting and member processes.
+- **.NET assemblies:** elevated, the runtime itself reports them through the CLR rundown ETW provider, including app domains and dynamic or in-memory assemblies. Unelevated, mapped images with a CLR header are listed instead.
+- **Autostart** covers Run/RunOnce keys (including Task Manager's enabled/disabled state), Startup folders, services and service DLLs, drivers, scheduled tasks with boot/logon/time triggers, Winlogon, IFEO debuggers and AppInit DLLs. `-Id` shows which of them start that process; the details view shows it too.
+- **GPU** comes from the "GPU Engine" and "GPU Process Memory" performance counters, the same source Task Manager uses. The process list has a GPU column.
+- **VirusTotal** is opt-in and hash-only: only the SHA-256 is sent, and only when you run the command, with your API key (`-ApiKey` or `$env:VT_API_KEY`). Files are never uploaded. "Unknown" means VirusTotal has never seen the file.
 
 ### Generic ETW
 
@@ -429,6 +541,26 @@ Get-PpTraceSession | Sort-Object EventsLost -Descending      # every ETW session
 
 ---
 
+## pp.exe (no PowerShell needed)
+
+`pp.exe` is the engine plus a small command line, published as one self-contained file (~35 MB, its own .NET runtime included). The installer puts it next to the module and offers to add it to PATH; it's also attached to each release.
+
+```
+pp                                 the live UI
+pp ui [--view V] [--pid N] [--stack]
+pp open <trace.etl>                reopen a saved trace
+pp ps [regex]                      list processes
+pp kill <regex> [--all] [--no-tree] [--force]     same picker as pk
+pp trace [--pid N] [--children] [--name P] [--kind …] [--path P] [--failures] [--stack] [--out x.etl] [--seconds N]
+pp read <trace.etl> [same filters]
+pp stack <pid> [tid]               thread call stacks
+pp dump <pid> [file.dmp] [--full]
+```
+
+Tracing still needs an elevated console. The PowerShell module remains the full toolkit: objects, filters, summaries and every command above.
+
+---
+
 ## Activity event reference
 
 Every `PowerProc.Tracing.ActivityEvent` has these properties:
@@ -445,6 +577,7 @@ Every `PowerProc.Tracing.ActivityEvent` has these properties:
 | `Duration` | For file operations: time from request to completion |
 | `CommandLine`, `ParentProcessId` | For `Process Start` and `Process Create` |
 | `RemoteAddress`, `RemotePort`, `Length` | For network events |
+| `Stack`, `HasStack` | The call stack, when captured with `-Stack` (reading `Stack` resolves symbols) |
 | `RawProperties`, `RawEventName` | The underlying ETW event |
 
 Operations by category:
@@ -465,12 +598,14 @@ Operations by category:
 
 The design rule is that nothing here can break the computer it runs on. These rules live in the engine and have no override switches:
 
-- **Nothing is installed in the system.** No drivers or services, and no system configuration is changed. Everything uses documented user-mode APIs.
+- **Nothing is installed in the system.** No drivers or services, and no system configuration is changed. Everything uses documented user-mode APIs. The one exception is `Enable-PpBootTrace`, which you run explicitly, which asks first, and which removes its registry key after the boot it records.
 - **Critical processes are untouchable.** Kill and suspend are refused for:
   - System, Idle, Secure System, Registry and Memory Compression
   - smss, csrss, wininit, winlogon, services, lsass and LsaIso, when they run from the Windows directory
   - any process Windows has marked critical, because terminating one bugchecks the machine
-- **Security software and credential stores are never touched or inspected.** This covers lsass, LsaIso, csrss and Defender/MDE processes. Their modules, memory and handle names are never read, so nothing looks like credential theft to endpoint protection. The engine never enables SeDebugPrivilege. In elevated sessions, .NET's own `Process` class (behind `Get-Process`) may enable it anyway; the guard doesn't rely on privileges.
+- **Security software and credential stores are never touched or inspected.** This covers lsass, LsaIso, csrss and Defender/MDE processes. Their modules, memory, environment, threads and handle names are never read, they are never dumped, and their handles are never closed, so nothing looks like credential theft to endpoint protection. The engine never enables SeDebugPrivilege. In elevated sessions, .NET's own `Process` class (behind `Get-Process`) may enable it anyway; the guard doesn't rely on privileges.
+- **Risky inspection is fenced too.** Thread-stack walks (which briefly suspend a thread), dumps and closing handles are refused for critical Windows processes and for the current shell. Dumps are also refused for processes hosting the shell. Closing a handle is refused for processes marked critical, always asks, and re-checks the handle first.
+- **Nothing leaves the machine unless you ask.** Symbols are only fetched for Microsoft modules by default, and VirusTotal lookups send a hash only when you run `Get-PpVirusTotal` with your own key.
 - **Confirmation first.** Kill and suspend ask (`ConfirmImpact = High`), in the UI too; `pk` asks `[y/N]` or makes you pick. `-WhatIf` is supported, and `Realtime` priority needs `-Force`.
 - **No PID-reuse accidents.** The start time is verified before acting.
 - **No self-freeze.** Suspending the current shell or a process hosting it, such as its terminal, is refused, and `pk` never offers them for killing.
@@ -491,8 +626,12 @@ src/PowerProc.Engine/    C# engine (net8.0), P/Invoke only
   Processes/             NtQuerySystemInformation snapshots, per-process details, actions + guard,
                          modules (Toolhelp), memory (VirtualQueryEx), handles (SystemExtendedHandleInformation)
   System/                TCP/UDP tables (iphlpapi), services (SCM), system counters, host-name cache
-  Tracing/               ETW sessions, TDH schema-driven decoder, activity monitor, generic tracer
+  Tracing/               ETW sessions (real-time and .etl), TDH schema-driven decoder, activity monitor,
+                         replay, trace metadata, boot AutoLogger, CLR rundown, generic tracer
+  Symbols/               PE/CodeView reader, symbol store + downloader, DbgHelp resolver, module maps,
+                         StackWalk64 thread stacks
   Tui/                   cell canvas with diff rendering, tables, braille graphs, views, SVG export
+src/PowerProc.Cli/       pp.exe: single-file self-contained front end over the same engine
 tools/                   packaging, screenshots
 tests/                   Pester suite
 ```
@@ -506,6 +645,8 @@ tests/                   Pester suite
   - files and keys opened *before* the trace started are named from the system handle table, read once at startup
 - **Results and ordering.** File operations are held until their OperationEnd event, which supplies the NTSTATUS result and the duration. A new process's events are held until its command line is known, so `Process Start` always comes first. Processes started by a followed process are tracked automatically.
 - **DNS-aware networking.** DNS answers seen by the tracer label later TCP/UDP events with host names. The Network view falls back to reverse DNS.
+- **Stacks.** Providers are enabled with `EVENT_ENABLE_PROPERTY_STACK_TRACE` and an `EVENT_FILTER_TYPE_STACKWALK` filter listing the event IDs that get a stack. Stacks arrive as extended data items on each event. With stacks on, the system logger also enables image-load events, whose rundown lists every module in every process (and the kernel's drivers) at the start. Frames are mapped to module + offset when the event is emitted, and named lazily: the PE CodeView record gives the PDB signature, the PDB is found or downloaded, and each image is loaded once into a private DbgHelp session at a synthetic base.
+- **Replay.** The session logs to a file and real time at once. A replay opens the file with `OpenTrace` and feeds the same callback. The clock used to expire held operations follows event timestamps, and live lookups (process paths, command lines, reverse DNS, registry reads) are switched off in favor of the saved metadata.
 - **Live UI.** Each frame is drawn to an off-screen cell grid and flushed as a diff inside a synchronized-update block, so there's no flicker. The same grid renders to plain text for tests and to SVG for the screenshots in this README.
 
 ## Performance
@@ -535,9 +676,10 @@ No events were lost in testing. A process snapshot takes 15–70 ms; the first o
 ## Development
 
 ```powershell
-./build.ps1 -Test                     # build + 43 Pester tests (tracing tests need admin)
+./build.ps1 -Test                     # build + 64 Pester tests (tracing tests need admin)
 ./tools/New-Screenshots.ps1           # regenerate docs/screenshots (admin; uses headless Edge)
 ./tools/Build-Package.ps1             # stage out/PowerProc + out/PowerProc-<version>.zip
+./tools/Build-Package.ps1 -Exe        # …and out/exe/pp.exe (single file, self-contained)
 ./tools/Build-Package.ps1 -Publish -ApiKey <key>   # publish to the PowerShell Gallery
 ```
 
@@ -548,7 +690,9 @@ No events were lost in testing. A process snapshot takes 15–70 ms; the first o
 ## Limitations
 
 - Tracing uses ETW, not a file-system minifilter driver. Paths of objects opened before the trace started come from the handle table, which covers most cases but not all.
-- The kernel registry provider doesn't capture `RegSetValue` data; the type and length are shown.
+- The kernel registry provider rarely includes `RegSetValue` data, so the value is read back from the registry when the event arrives ("read after write"). It can race: another write, or a delete, may land in between, and a value already deleted shows only its type and length.
+- On-demand thread stacks are user mode only; kernel frames need a driver. ETW event stacks do include kernel frames.
+- No minifilter-level completeness and no full access to protected (PPL) processes; both need a driver.
 - Fast-I/O reads and writes that complete without an IRP may have an empty `Result`.
 - `Trace-PpCommand` attributes child processes only, not work done inside PowerShell itself.
-- x64 only, Windows 10/11 only.
+- x64 only, Windows 10/11 only. Thread stacks and `pp.exe` are x64 builds (32-bit processes are walked too).

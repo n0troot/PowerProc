@@ -23,7 +23,7 @@ BeforeAll {
 
 Describe 'Module' {
     It 'exports all commands and aliases' {
-        (Get-Command -Module PowerProc -CommandType Function).Count | Should -Be 24
+        (Get-Command -Module PowerProc -CommandType Function).Count | Should -Be 40
         (Get-Alias pp).Definition | Should -Be 'Show-PowerProc'
         (Get-Alias ppwatch).Definition | Should -Be 'Watch-PpActivity'
         (Get-Alias pk).Definition | Should -Be 'Stop-PpProcessMatch'
@@ -73,7 +73,9 @@ Describe 'Process inspection' {
         $threads = Get-PpThread -Id $PID
         $threads.Count | Should -BeGreaterThan 3
         $threads | ForEach-Object { $_.ProcessId | Should -Be $PID }
-        ($threads | Where-Object StartSymbol -match '\.(dll|exe)\+0x').Count | Should -BeGreaterThan 0
+        # module!function+0x.. with symbols (ntdll's come from the Microsoft symbol server), module+0x.. without
+        ($threads | Where-Object StartSymbol -match '^[\w.-]+(![\w:<>~`]+)?(\+0x[0-9a-f]+)?$').Count | Should -BeGreaterThan 0
+        ($threads | Where-Object StartSymbol -like 'ntdll!*').Count | Should -BeGreaterThan 0
     }
     It 'lists modules and verifies signatures' {
         $ntdll = Get-PpModule -Id $PID -Name ntdll.dll -VerifySignature
@@ -405,7 +407,8 @@ Describe 'Live UI (headless render)' {
         Render @() -Id $PID | Should -Match 'Command line'
         Render @('Right') -Id $PID | Should -Match 'Start address'
         Render @('Right', 'Right') -Id $PID | Should -Match 'Base.+Size.+Path'
-        Render @('Left') -Id $PID | Should -Match 'SeChangeNotifyPrivilege'
+        Render @('Left', 'Left', 'Left') -Id $PID | Should -Match 'SeChangeNotifyPrivilege'
+        Render @('Left', 'Left') -Id $PID | Should -Match 'APPDATA'
     }
     It 'shows help' {
         Render @('F1') | Should -Match 'Safety'
@@ -414,5 +417,159 @@ Describe 'Live UI (headless render)' {
         $screen = Render @('wait:2500') -View Activity
         $screen | Should -Match 'REC'
         $screen | Should -Match 'Operation'
+    }
+    It 'shows a thread stack from the Threads tab' {
+        $p = Start-Throwaway
+        try {
+            Start-Sleep -Milliseconds 500
+            $screen = Render @('Right', 'wait:300', 'Enter', 'wait:300') -Id $p.Id
+            $screen | Should -Match 'user-mode frames'
+            $screen | Should -Match 'ntdll'
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'Symbols and stacks' {
+    It 'resolves ntdll addresses to function names' {
+        $mods = Get-PpModule -Id $PID -Name ntdll.dll
+        $img = [PowerProc.Symbols.PeFile]::Read($mods.Path)
+        $img.PdbName | Should -Be 'ntdll.pdb'
+        $p = $false
+        $name = [PowerProc.Symbols.SymbolResolver]::Format('ntdll.dll', $img, 0x1000, $true, [ref]$p)
+        $name | Should -Match '^ntdll[!+]'
+    }
+    It 'walks the stack of another process''s thread' {
+        $p = Start-Throwaway
+        try {
+            Start-Sleep -Milliseconds 500
+            $st = Get-PpThreadStack -Id $p.Id | Select-Object -First 1
+            $st.Frames.Count | Should -BeGreaterThan 2
+            ($st.Frames.Symbol -join "`n") | Should -Match 'ntdll'
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    It 'refuses to walk this shell''s threads or lsass' {
+        { Get-PpThreadStack -Id $PID -ThreadId ([AppDomain]::GetCurrentThreadId()) -ErrorAction Stop } | Should -Throw '*current PowerShell*'
+        $l = Get-Process lsass
+        { Get-PpThreadStack -Id $l.Id -ThreadId $l.Threads[0].Id -ErrorAction Stop } | Should -Throw '*never inspected*'
+    }
+}
+
+Describe 'Deep inspection' {
+    It 'reads another process''s environment' {
+        $env:PP_TEST_ENV = "value-$PID"
+        $p = Start-Throwaway
+        try {
+            (Get-PpEnvironment -Id $p.Id -Name PP_TEST_ENV).Value | Should -Be "value-$PID"
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Remove-Item Env:PP_TEST_ENV }
+    }
+    It 'extracts strings from a file and from memory' {
+        $s = @(Get-PpString -Path "$env:windir\System32\cmd.exe" -MinLength 10 | Select-Object -First 200)
+        $s.Count | Should -BeGreaterThan 10
+        $p = Start-Process cmd -ArgumentList '/k', "rem pp-memory-marker-$PID" -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 500
+            (Get-PpString -Id $p.Id -Memory -MinLength 12 | Where-Object Text -like "*pp-memory-marker-$PID*" | Select-Object -First 1) | Should -Not -BeNullOrEmpty
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    It 'writes a mini dump of a throwaway process, and never of lsass or itself' {
+        $p = Start-Throwaway
+        $path = Join-Path $env:TEMP "pp-test-$PID.dmp"
+        try {
+            $f = Save-PpProcessDump -Id $p.Id -Path $path -Confirm:$false
+            $f.Length | Should -BeGreaterThan 1KB
+            Save-PpProcessDump -Id (Get-Process lsass).Id -Path "$path.2" -Confirm:$false -ErrorAction SilentlyContinue -ErrorVariable e1
+            $e1 | Should -Not -BeNullOrEmpty
+            Save-PpProcessDump -Id $PID -Path "$path.3" -Confirm:$false -ErrorAction SilentlyContinue -ErrorVariable e2
+            $e2 | Should -Not -BeNullOrEmpty
+            Test-Path "$path.2", "$path.3" | Should -Not -Contain $true
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Remove-Item $path -ErrorAction SilentlyContinue }
+    }
+    It 'closes a file handle held by another process' {
+        $file = Join-Path $env:TEMP "pp-locked-$PID.txt"
+        Set-Content $file 'locked'
+        $holder = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "`$f = [IO.File]::Open('$file', 'Open', 'Read', 'None'); Start-Sleep 60" -WindowStyle Hidden -PassThru
+        try {
+            Wait-Until { @(Get-PpHandle -Id $holder.Id -Type File -Name "*pp-locked-$PID*").Count -gt 0 } 10000 | Should -BeTrue
+            { Remove-Item $file -ErrorAction Stop } | Should -Throw
+            $r = Get-PpHandle -Id $holder.Id -Type File -Name "*pp-locked-$PID*" | Close-PpHandle -Confirm:$false -PassThru
+            $r.Success | Should -BeTrue
+            { Remove-Item $file -ErrorAction Stop } | Should -Not -Throw
+        }
+        finally { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue; Remove-Item $file -ErrorAction SilentlyContinue }
+    }
+    It 'refuses to close handles in this shell' {
+        (Close-PpHandle -ProcessId $PID -Handle 4 -Confirm:$false -PassThru -ErrorAction SilentlyContinue).Success | Should -BeFalse
+    }
+    It 'lists .NET assemblies of a PowerShell process' {
+        $p = Start-Process pwsh -ArgumentList '-NoProfile', '-NoExit', '-Command', '1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep 3
+            (Get-PpDotNetAssembly -Id $p.Id).Name | Should -Contain 'System.Management.Automation'
+        }
+        finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    It 'lists autostart locations' {
+        $all = Get-PpAutostart
+        $all.Count | Should -BeGreaterThan 10
+        ($all | Where-Object Category -eq 'Service').Count | Should -BeGreaterThan 0
+        [PowerProc.Autostart]::ResolveImage('"C:\Program Files\x\y.exe" --flag') | Should -Be 'C:\Program Files\x\y.exe'
+        [PowerProc.Autostart]::ResolveImage('%windir%\system32\notepad.exe /a') | Should -Be "$env:windir\system32\notepad.exe"
+    }
+    It 'reports job membership and GPU use without failing' {
+        { Get-PpJob -Id $PID -ErrorAction Stop } | Should -Not -Throw
+        try { $null = Get-PpGpuUsage -SampleMilliseconds 200 }
+        catch { Set-ItResult -Inconclusive -Because "no GPU counters: $_" }
+    }
+    It 'refuses VirusTotal lookups without an API key and never uploads' {
+        $saved = $env:VT_API_KEY
+        Remove-Item Env:VT_API_KEY -ErrorAction SilentlyContinue
+        try { { Get-PpVirusTotal -Id $PID -ApiKey '' } | Should -Throw '*API key*' }
+        finally { if ($saved) { $env:VT_API_KEY = $saved } }
+        (Get-Command Get-PpVirusTotal).Definition | Should -Not -Match 'Invoke-RestMethod[^\n]*-Method\s+Post'
+    }
+    It 'reports boot trace status and changes nothing with -WhatIf' -Skip:(-not $script:IsAdmin) {
+        $before = Get-PpBootTrace
+        Enable-PpBootTrace -WhatIf
+        (Get-PpBootTrace).Configured | Should -Be $before.Configured
+    }
+}
+
+Describe 'Stacks, saved traces and replay' -Skip:(-not $script:IsAdmin) {
+    It 'captures stacks, saves an .etl and replays it with the same events' {
+        $dir = Join-Path $env:TEMP "pp-etl-$PID"
+        $etl = Join-Path $dir 'test.etl'
+        $key = "HKCU\Software\PowerProcEtl$PID"
+        try {
+            # The value is read back when the event arrives (ETW flushes every second): give it time before the delete.
+            $s = Trace-PpCommand -Summary -Kind 'Process, Registry' -Stack -OutFile $etl -ScriptBlock ([scriptblock]::Create("reg add $key /v Answer /d forty-two /f >`$null; Start-Sleep 3; reg delete $key /f >`$null"))
+            Test-Path $etl | Should -BeTrue
+            Test-Path (Join-Path $dir 'test.ppmeta.json') | Should -BeTrue
+            $set = $s.Events | Where-Object { $_.Operation -eq 'RegSetValue' -and $_.Path -eq "$key\Answer" } | Select-Object -First 1
+            $set | Should -Not -BeNullOrEmpty
+            $set.HasStack | Should -BeTrue
+            ($set.Stack.Symbol -join "`n") | Should -Match 'advapi32|KERNELBASE|reg!'
+            $set.Detail | Should -Match 'read after write'
+
+            $replay = @(Read-PpTrace $etl -ProcessName reg -Kind Registry)
+            $rset = $replay | Where-Object { $_.Operation -eq 'RegSetValue' -and $_.Path -eq "$key\Answer" } | Select-Object -First 1
+            $rset | Should -Not -BeNullOrEmpty
+            $rset.HasStack | Should -BeTrue
+        }
+        finally { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'pp.exe' -Skip:(-not (Test-Path (Join-Path $PSScriptRoot '..\out\exe\pp.exe'))) {
+    BeforeAll { $script:Exe = Join-Path $PSScriptRoot '..\out\exe\pp.exe' }
+    It 'runs without PowerShell' {
+        & $script:Exe version | Should -Match '^pp \d'
+        (& $script:Exe ps pwsh) -join "`n" | Should -Match "$PID"
+        & $script:Exe kill zzz-no-such-process 2>$null
+        $LASTEXITCODE | Should -Be 1
     }
 }

@@ -6,6 +6,17 @@ namespace PowerProc.Tracing
 {
     public enum ActivityCategory { Process, Thread, Image, File, Registry, Network, Dns }
 
+    /// <summary>Which events get a call stack.</summary>
+    public enum ActivityStackMode
+    {
+        Off,
+        /// <summary>The interesting ones: process/thread start, image load, file create/write/delete/rename,
+        /// registry create/delete/set, TCP connect/accept.</summary>
+        Default,
+        /// <summary>Every traced event. Expensive on a busy machine.</summary>
+        All,
+    }
+
     [Flags]
     public enum ActivityKinds
     {
@@ -46,6 +57,42 @@ namespace PowerProc.Tracing
         public string RemoteAddress { get; internal set; }
         public int? RemotePort { get; internal set; }
         public long? Length { get; internal set; }
+        private PowerProc.Symbols.StackFrame[] _stack;
+        private bool _stackTrimmed;
+
+        /// <summary>
+        /// The call stack captured with the event (innermost frame first), when stacks were on, without
+        /// ETW's own stack-walk frames. Reading it resolves symbols, which may download PDBs the first time.
+        /// </summary>
+        public PowerProc.Symbols.StackFrame[] Stack
+        {
+            get
+            {
+                if (_stack != null && !_stackTrimmed)
+                {
+                    _stack = PowerProc.Symbols.StackFrame.TrimTracing(_stack, true);
+                    _stackTrimmed = true;
+                }
+                return _stack;
+            }
+        }
+
+        /// <summary>The stack without waiting for symbol downloads (untrimmed while ntoskrnl's PDB is on its way).</summary>
+        public PowerProc.Symbols.StackFrame[] StackNoWait
+        {
+            get
+            {
+                if (_stack == null || _stackTrimmed) return _stack;
+                var t = PowerProc.Symbols.StackFrame.TrimTracing(_stack, false);
+                if (t == null) return _stack;
+                _stack = t;
+                _stackTrimmed = true;
+                return t;
+            }
+        }
+
+        internal PowerProc.Symbols.StackFrame[] RawStack { set { _stack = value; _stackTrimmed = false; } }
+        public bool HasStack => _stack != null && _stack.Length > 0;
 
         internal EtwEvent Raw;
         internal ulong Irp;

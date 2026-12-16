@@ -8,6 +8,10 @@ if (-not ('PowerProc.ProcessProvider' -as [type])) {
     }
     Add-Type -LiteralPath $script:EnginePath
 }
+# .NET can't unload an assembly: a session that imported an older PowerProc keeps its old engine.
+if (-not ('PowerProc.Tracing.BootTrace' -as [type])) {
+    throw 'An older PowerProc engine is already loaded in this PowerShell session, and .NET cannot unload it. Open a new PowerShell window to use the updated PowerProc.'
+}
 
 $script:Provider = [PowerProc.ProcessProvider]::new()
 $script:LastSample = [datetime]::MinValue
@@ -118,15 +122,25 @@ function Show-PowerProc {
         [Alias('ProcessId')]
         [int] $Id,
         [switch] $Flat,
-        [int] $ActivityProcessId
+        [int] $ActivityProcessId,
+        # Open a saved .etl trace in the Activity view instead of tracing live.
+        [Alias('Path')]
+        [string] $TraceFile,
+        # Activity view: capture call stacks from the start (toggle with k inside).
+        [switch] $Stack
     )
     $o = [PowerProc.Tui.PowerProcOptions]::new()
     $o.StartView = $View
     $o.RefreshMilliseconds = $RefreshInterval
     $o.Filter = $Filter
     $o.Tree = -not $Flat
+    $o.Stacks = [bool]$Stack
     if ($PSBoundParameters.ContainsKey('Id')) { $o.ProcessId = $Id }
     if ($PSBoundParameters.ContainsKey('ActivityProcessId')) { $o.ActivityProcessId = $ActivityProcessId; $o.StartView = 'Activity' }
+    if ($TraceFile) {
+        $o.TraceFile = (Resolve-Path -LiteralPath $TraceFile -ErrorAction Stop).ProviderPath
+        $o.StartView = 'Activity'
+    }
     [PowerProc.Tui.PowerProcApp]::Run($o)
 }
 
@@ -254,7 +268,8 @@ function Get-PpThread {
             $mods = $null
             if (-not $NoSymbols) { try { $mods = [PowerProc.ProcessMemory]::GetModules($i) } catch { } }
             foreach ($t in $p.Threads) {
-                $t.StartSymbol = [PowerProc.ProcessMemory]::ResolveAddress($t.Win32StartAddress, $mods)
+                $t.StartSymbol = if ($NoSymbols) { [PowerProc.ProcessMemory]::ResolveAddress($t.Win32StartAddress, $mods) }
+                else { [PowerProc.Symbols.SymbolResolver]::Describe($t.Win32StartAddress, $mods, $true) }
                 $t
             }
         }
@@ -706,8 +721,10 @@ function Stop-PpProcessMatch {
     foreach ($c in $targets) {
         $what = if ($tree -and $c.ChildCount) { "$($c.Name) ($($c.Id)) and $($c.ChildCount) child process(es)" } else { "$($c.Name) ($($c.Id))" }
         if (-not $PSCmdlet.ShouldProcess($what, $(if ($tree) { 'Kill process tree' } else { 'Kill process' }))) { continue }
-        $results = if ($tree) { @([PowerProc.ProcessActions]::TerminateTree($c.Id, $c.StartTime)) }
-                   else { @([PowerProc.ProcessActions]::Terminate($c.Id, $c.StartTime, 1)) }
+        # @() around the whole if: an if used as a value unrolls a one-item array to a bare object,
+        # and strict mode then rejects .Count on it.
+        $results = @(if ($tree) { [PowerProc.ProcessActions]::TerminateTree($c.Id, $c.StartTime) }
+                     else { [PowerProc.ProcessActions]::Terminate($c.Id, $c.StartTime, 1) })
         $failed = @($results | Where-Object { -not $_.Success })
         if ($failed.Count -eq 0) {
             $extra = if ($results.Count -gt 1) { " + $($results.Count - 1) child process$(if ($results.Count -gt 2) { 'es' })" } else { '' }
@@ -861,6 +878,26 @@ function New-PpActivityFilter {
     $f
 }
 
+function Get-PpStackMode($Bound) {
+    if ($Bound['AllStacks']) { [PowerProc.Tracing.ActivityStackMode]::All }
+    elseif ($Bound['Stack']) { [PowerProc.Tracing.ActivityStackMode]::Default }
+    else { [PowerProc.Tracing.ActivityStackMode]::Off }
+}
+
+function Resolve-PpOutFile([string] $Path) {
+    if (-not $Path) { return $null }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ([IO.Path]::GetExtension($full) -ne '.etl') { $full += '.etl' }
+    $full
+}
+
+function Write-PpSavedTrace([PowerProc.Tracing.ActivityMonitor] $Monitor) {
+    if (-not $Monitor.OutputFile) { return }
+    if ($Monitor.MetaError) { Write-Warning "The trace was saved, but its metadata could not be written: $($Monitor.MetaError.Message)" }
+    $f = Get-Item -LiteralPath $Monitor.OutputFile -ErrorAction SilentlyContinue
+    if ($f) { Write-Host ("Saved trace: {0} ({1:N1} MB). Open it with: pp -TraceFile '{0}'  or  Read-PpTrace '{0}'" -f $f.FullName, ($f.Length / 1MB)) -ForegroundColor DarkGray }
+}
+
 function Write-PpTraceStatistics([PowerProc.Tracing.ActivityMonitor] $Monitor) {
     $s = $Monitor.GetStatistics()
     Write-Verbose ("Trace {0}: {1:N0} kernel events, {2:N0} emitted, {3:N0} filtered, in {4:N1} s" -f $s.SessionName, $s.RawEvents, $s.Emitted, $s.Filtered, $s.Elapsed.TotalSeconds)
@@ -884,8 +921,23 @@ function Write-PpTraceStatistics([PowerProc.Tracing.ActivityMonitor] $Monitor) {
     Which event families to capture: Process, Thread, Image, File, Registry, Network, Dns (default: all but Thread).
 .PARAMETER IncludeChildren
     Also follow processes started by the matched processes while tracing.
+.PARAMETER Stack
+    Capture a call stack with the interesting events (process/thread start, image load, file create,
+    write, delete and rename, registry create/set/delete, TCP connect/accept). Each event's Stack
+    property lists the frames, kernel and user mode, resolved to function names with symbols
+    downloaded from the Microsoft symbol server (Windows images only; see Set-PpSymbolOption).
+.PARAMETER AllStacks
+    Capture a stack with every event. Expensive on a busy machine; combine with a narrow filter.
+.PARAMETER OutFile
+    Also save the raw trace to this .etl file (plus a .ppmeta.json next to it with the state at start),
+    to reopen later with Read-PpTrace or pp -TraceFile. Everything the kernel providers deliver is
+    saved, not just the events that pass the filter, so a replay can use a different filter.
 .EXAMPLE
     Watch-PpActivity -ProcessName notepad
+.EXAMPLE
+    Watch-PpActivity -ProcessName myapp -Kind File -Stack | Where-Object Operation -eq WriteFile | Select-Object -First 1 -ExpandProperty Stack
+.EXAMPLE
+    Watch-PpActivity -Seconds 60 -OutFile C:\traces\slow-login.etl | Out-Null
 .EXAMPLE
     Watch-PpActivity -Kind Registry -Path 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' -Seconds 60
 .EXAMPLE
@@ -929,6 +981,12 @@ function Watch-PpActivity {
         [switch] $FailuresOnly,
         [switch] $IncludeSelf,
         [switch] $AllFileOperations,
+        [switch] $Stack,
+        [switch] $AllStacks,
+        [string] $OutFile,
+
+        [ValidateRange(16, 65536)]
+        [int] $MaxFileMB = 4096,
 
         [ValidateRange(1, 86400)]
         [int] $Seconds,
@@ -939,6 +997,9 @@ function Watch-PpActivity {
     Assert-PpElevated 'Watch-PpActivity'
     $filter = New-PpActivityFilter $PSBoundParameters $Kind
     $monitor = [PowerProc.Tracing.ActivityMonitor]::new($filter, 250000)
+    $monitor.Stacks = Get-PpStackMode $PSBoundParameters
+    $monitor.OutputFile = Resolve-PpOutFile $OutFile
+    $monitor.MaxFileMB = $MaxFileMB
     try {
         $monitor.Start()
         Write-Verbose "Tracing in ETW session $($monitor.SessionName). Press Ctrl+C to stop."
@@ -965,6 +1026,78 @@ function Watch-PpActivity {
     }
     finally {
         $monitor.Dispose()
+        Write-PpSavedTrace $monitor
+    }
+}
+
+<#
+.SYNOPSIS
+    Reads a trace saved with -OutFile (Watch-PpActivity, Trace-PpCommand, the live view's S key) or a
+    boot trace, and streams its events through the same decoder and filters as a live trace.
+.DESCRIPTION
+    The .ppmeta.json saved next to the trace restores what an .etl alone can't: names of files,
+    registry keys and processes that were already open when tracing started, and module lists so call
+    stacks resolve (on another machine too: PDB signatures are saved, symbols come from the server).
+    Reading a trace file does not need elevation.
+.EXAMPLE
+    Read-PpTrace C:\traces\slow-login.etl -ProcessName winlogon -Kind Registry
+.EXAMPLE
+    Read-PpTrace .\build.etl -FailuresOnly | Group-Object Path | Sort-Object Count -Descending
+#>
+function Read-PpTrace {
+    [CmdletBinding()]
+    [OutputType([PowerProc.Tracing.ActivityEvent])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string] $Path,
+
+        [SupportsWildcards()]
+        [string[]] $ProcessName,
+
+        [Alias('PID')]
+        [int[]] $ProcessId,
+
+        [PowerProc.Tracing.ActivityKinds] $Kind = 'All',
+
+        [switch] $IncludeChildren,
+        # Only events whose path matches (the -Path filter of Watch-PpActivity).
+        [SupportsWildcards()] [string[]] $EventPath,
+        [SupportsWildcards()] [string[]] $ExcludePath,
+        [SupportsWildcards()] [string[]] $Operation,
+        [SupportsWildcards()] [string[]] $ExcludeOperation,
+        [SupportsWildcards()] [string[]] $ExcludeProcessName,
+        [SupportsWildcards()] [string[]] $Result,
+        [switch] $FailuresOnly,
+
+        [ValidateRange(1, [int]::MaxValue)]
+        [int] $MaxEvents
+    )
+    process {
+        $full = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+        $bound = @{} + $PSBoundParameters
+        $bound.Remove('Path')
+        if ($bound.ContainsKey('EventPath')) { $bound.Path = $bound.EventPath; $bound.Remove('EventPath') }
+        $filter = New-PpActivityFilter $bound $Kind
+        $filter.ExcludeSelf = $false
+        $monitor = [PowerProc.Tracing.ActivityMonitor]::OpenTrace($full, $filter, 50000)
+        if (-not $monitor.Meta) { Write-Verbose "No $([IO.Path]::GetFileName([PowerProc.Tracing.TraceMeta]::PathFor($full))) next to the trace: files and keys opened before it started will be unnamed." }
+        try {
+            $monitor.Start()
+            $count = 0
+            $ev = $null
+            while ($true) {
+                if ($monitor.TryTake([ref]$ev, 200)) {
+                    $ev
+                    if ($MaxEvents -and ++$count -ge $MaxEvents) { break }
+                }
+                elseif ($monitor.IsCompleted -and $monitor.QueueLength -eq 0) { break }
+            }
+            if ($monitor.Error) { Write-Error -Exception $monitor.Error }
+        }
+        finally {
+            $monitor.Dispose()
+        }
     }
 }
 
@@ -999,6 +1132,11 @@ function Trace-PpCommand {
         [PowerProc.Tracing.ActivityKinds] $Kind = 'Default',
         [switch] $AllFileOperations,
         [switch] $Summary,
+        # Capture call stacks (see Watch-PpActivity -Stack).
+        [switch] $Stack,
+        [switch] $AllStacks,
+        # Also save the raw trace to this .etl file.
+        [string] $OutFile,
 
         [ValidateRange(0, 30000)]
         [int] $SettleMilliseconds = 1000
@@ -1010,6 +1148,8 @@ function Trace-PpCommand {
     $filter.ExcludeSelf = $true
     $filter.AllFileOperations = [bool]$AllFileOperations
     $monitor = [PowerProc.Tracing.ActivityMonitor]::new($filter, 1000000)
+    $monitor.Stacks = Get-PpStackMode $PSBoundParameters
+    $monitor.OutputFile = Resolve-PpOutFile $OutFile
     $events = [Collections.Generic.List[PowerProc.Tracing.ActivityEvent]]::new()
     $exitCode = $null
     $label = if ($ScriptBlock) { $ScriptBlock.ToString().Trim() } else { (@($FilePath) + @($ArgumentList)) -join ' ' }
@@ -1039,6 +1179,7 @@ function Trace-PpCommand {
     }
     finally {
         $monitor.Dispose()
+        Write-PpSavedTrace $monitor
     }
 
     if (-not $Summary) { return $events }
@@ -1192,6 +1333,517 @@ function Watch-PpEtwEvent {
 
 #endregion
 
+#region boot tracing
+
+<#
+.SYNOPSIS
+    Records the next boot: registers an ETW AutoLogger so Windows starts a PowerProc trace during startup.
+.DESCRIPTION
+    This is the only PowerProc command that changes system configuration. It writes one registry key
+    (HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\PowerProcBoot). After the reboot, the first
+    elevated Import-Module PowerProc (or Disable-PpBootTrace) stops the boot session and deletes the
+    key, so it runs once. The file is capped at -MaxFileMB; logging stops there.
+
+    It starts later than a boot-start driver would: the very first moments of boot (before the
+    AutoLogger sessions start) are not covered. Endpoint security software may report a new AutoLogger.
+.EXAMPLE
+    Enable-PpBootTrace; Restart-Computer
+    # after logging back in, elevated:
+    pp -TraceFile (Get-PpBootTrace).FilePath
+#>
+function Enable-PpBootTrace {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [string] $Path = [PowerProc.Tracing.BootTrace]::DefaultPath,
+        [PowerProc.Tracing.ActivityKinds] $Kind = 'Process, Image, File, Network',
+        [switch] $Stack,
+        [ValidateRange(16, 16384)]
+        [int] $MaxFileMB = 1024
+    )
+    Assert-PpElevated 'Enable-PpBootTrace'
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($PSCmdlet.ShouldProcess('HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\PowerProcBoot', "Register a boot trace ($Kind) writing to $full, at most $MaxFileMB MB")) {
+        [PowerProc.Tracing.BootTrace]::Enable($full, $Kind, [bool]$Stack, $MaxFileMB)
+        Write-Host "Boot trace armed. Reboot; afterwards, an elevated Import-Module PowerProc collects it and removes the registry entry." -ForegroundColor Yellow
+        [PowerProc.Tracing.BootTrace]::GetStatus()
+    }
+}
+
+<#
+.SYNOPSIS
+    Stops a boot trace and removes its AutoLogger registry entry. Returns the trace file.
+#>
+function Disable-PpBootTrace {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Low')]
+    param()
+    Assert-PpElevated 'Disable-PpBootTrace'
+    $s = [PowerProc.Tracing.BootTrace]::GetStatus()
+    if (-not $s.Configured -and -not $s.Running) { Write-Verbose 'No boot trace is configured.'; return }
+    if ($PSCmdlet.ShouldProcess('PowerProcBoot', 'Stop the boot trace and delete its AutoLogger entry')) {
+        $file = [PowerProc.Tracing.BootTrace]::Disable()
+        if ($file -and (Test-Path -LiteralPath $file)) { Get-Item -LiteralPath $file }
+    }
+}
+
+<#
+.SYNOPSIS
+    Shows whether a boot trace is armed, running or recorded.
+#>
+function Get-PpBootTrace {
+    [CmdletBinding()]
+    [OutputType([PowerProc.Tracing.BootTraceStatus])]
+    param()
+    [PowerProc.Tracing.BootTrace]::GetStatus()
+}
+
+#endregion
+
+#region deep inspection
+
+<#
+.SYNOPSIS
+    Captures the user-mode call stack of threads in a process, with function names.
+.DESCRIPTION
+    Each thread is suspended for the moment it takes to read its registers and walk its stack, then
+    resumed. Symbols for Windows modules are downloaded from the Microsoft symbol server on first use.
+    Kernel frames would need a driver and are not shown. Not allowed on security products, credential
+    stores, critical system processes or the current PowerShell process.
+.EXAMPLE
+    Get-PpThreadStack -Id (Get-Process notepad).Id
+.EXAMPLE
+    Get-PpThread -Id 1234 | Sort-Object CpuPercent -Descending | Select-Object -First 1 | Get-PpThreadStack
+#>
+function Get-PpThreadStack {
+    [CmdletBinding()]
+    [OutputType([PowerProc.Symbols.ThreadStack])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int] $Id,
+
+        [Parameter(Position = 1)]
+        [int[]] $ThreadId
+    )
+    process {
+        # Piping Get-PpThread passes the thread's own Id as -Id; map it back.
+        $procId = $Id
+        $tids = $ThreadId
+        if ($_ -is [PowerProc.ThreadInfo]) { $procId = $_.ProcessId; $tids = @($_.Id) }
+        if (-not $tids) {
+            $null = Update-PpSnapshot 0
+            $p = $script:Provider.Get($procId)
+            if (-not $p) { Write-Error -Message "No process with ID $procId." -Category ObjectNotFound; return }
+            $tids = $p.Threads.Id
+        }
+        foreach ($t in $tids) {
+            try { [PowerProc.Symbols.ThreadStacks]::Capture($procId, $t) }
+            catch { Write-Error -Message "Thread $t of process ${procId}: $($_.Exception.InnerException.Message ?? $_.Exception.Message)" -TargetObject $t }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Writes a memory dump of a process (.dmp) for a debugger.
+.DESCRIPTION
+    -Kind Mini (default) has threads, stacks, modules and handles: a few MB. -Kind Full adds all of the
+    process's memory. Never allowed for security products, credential stores, critical Windows
+    processes, this PowerShell process or a process that hosts it. A dump contains whatever was in
+    the process's memory (documents, tokens, passwords): treat the file accordingly.
+.EXAMPLE
+    Save-PpProcessDump -Id (Get-Process myapp).Id -Path C:\dumps\myapp.dmp -Kind Full
+#>
+function Save-PpProcessDump {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    [OutputType([IO.FileInfo])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int] $Id,
+
+        [Parameter(Position = 1)]
+        [string] $Path,
+
+        [PowerProc.DumpKind] $Kind = 'Mini',
+
+        [Parameter(ValueFromPipelineByPropertyName)]
+        [datetime] $StartTime
+    )
+    process {
+        $null = Update-PpSnapshot 0
+        $p = $script:Provider.Get($Id)
+        if (-not $p) { Write-Error -Message "No process with ID $Id." -Category ObjectNotFound; return }
+        if (-not $Path) { $Path = Join-Path (Get-Location).ProviderPath ("{0}_{1}_{2:yyyyMMdd-HHmmss}.dmp" -f [IO.Path]::GetFileNameWithoutExtension($p.Name), $Id, (Get-Date)) }
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        if ($PSCmdlet.ShouldProcess("$($p.Name) ($Id)", "Write a $Kind dump to $full")) {
+            $start = if ($PSBoundParameters.ContainsKey('StartTime')) { [Nullable[datetime]]$StartTime } else { [Nullable[datetime]]$p.StartTime }
+            try { [PowerProc.ProcessDump]::Write($Id, $full, $Kind, $start) }
+            catch { Write-Error -Message ($_.Exception.InnerException.Message ?? $_.Exception.Message) -TargetObject $Id }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Closes a handle inside another process (the classic "file is locked by another process" fix).
+.DESCRIPTION
+    The handle is re-checked first: if its value now refers to a different object or type, nothing is
+    closed. Closing a handle a program still uses can make it misbehave or crash, so this asks for
+    confirmation (ConfirmImpact High). Never allowed for security products, credential stores,
+    critical processes or the current PowerShell process.
+.EXAMPLE
+    Find-PpHandle 'C:\work\report.xlsx' | Close-PpHandle
+#>
+function Close-PpHandle {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    [OutputType([PowerProc.ActionResult])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('PID', 'Id')]
+        [int] $ProcessId,
+
+        [Parameter(Mandatory, Position = 1, ValueFromPipelineByPropertyName)]
+        [uint64] $Handle,
+
+        [Parameter(ValueFromPipelineByPropertyName)]
+        [uint64] $Object = 0,
+
+        [Parameter(ValueFromPipelineByPropertyName)]
+        [string] $Type,
+
+        [Parameter(ValueFromPipelineByPropertyName)]
+        [string] $Name,
+
+        [switch] $PassThru
+    )
+    process {
+        $what = "handle 0x{0:x}{1}{2}" -f $Handle, $(if ($Type) { " ($Type)" }), $(if ($Name) { " $Name" })
+        $pname = [IO.Path]::GetFileName([PowerProc.ProcessInspector]::GetImagePath($ProcessId))
+        if ($PSCmdlet.ShouldProcess("$pname ($ProcessId)", "Close $what")) {
+            Write-PpActionResult ([PowerProc.HandleCloser]::Close($ProcessId, $Handle, $Object, $(if ($Type) { $Type } else { $null }))) -PassThru:$PassThru
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Reads the environment variables of another process.
+.EXAMPLE
+    Get-PpEnvironment -Id (Get-Process code).Id | Where-Object Name -like '*PROXY*'
+#>
+function Get-PpEnvironment {
+    [CmdletBinding()]
+    [OutputType([PowerProc.EnvironmentVariable])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int[]] $Id,
+        [Parameter(Position = 1)]
+        [SupportsWildcards()]
+        [string] $Name = '*'
+    )
+    process {
+        foreach ($i in $Id) {
+            try { [PowerProc.ProcessEnvironment]::Get($i) | Where-Object Name -like $Name }
+            catch { Write-Error -Message "Process ${i}: $($_.Exception.InnerException.Message ?? $_.Exception.Message)" -TargetObject $i }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Shows the job object a process belongs to: its limits, accounting and the other processes in it.
+.EXAMPLE
+    Get-PpJob -Id $PID
+#>
+function Get-PpJob {
+    [CmdletBinding()]
+    [OutputType([PowerProc.JobInfo])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int[]] $Id
+    )
+    process {
+        foreach ($i in $Id) {
+            try {
+                $j = [PowerProc.JobQuery]::Get($i)
+                if ($j) { $j } else { Write-Verbose "Process $i is not in a job." }
+            }
+            catch { Write-Error -Message "Process ${i}: $($_.Exception.InnerException.Message ?? $_.Exception.Message)" -TargetObject $i }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Extracts printable strings (ASCII and UTF-16) from a file, a process's image, or a process's memory.
+.EXAMPLE
+    Get-PpString -Path .\tool.exe -MinLength 8 | Where-Object Text -match 'https?://'
+.EXAMPLE
+    Get-PpString -Id 1234 -Memory | Where-Object Text -like '*password*'
+#>
+function Get-PpString {
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    [OutputType([PowerProc.FoundString])]
+    param(
+        [Parameter(Mandatory, Position = 0, ParameterSetName = 'Path', ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string] $Path,
+
+        [Parameter(Mandatory, ParameterSetName = 'Id', ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int] $Id,
+
+        # Scan the process's private memory instead of its image file.
+        [Parameter(ParameterSetName = 'Id')]
+        [switch] $Memory,
+
+        [ValidateRange(3, 1024)]
+        [int] $MinLength = 6,
+
+        [ValidateSet('ASCII', 'Unicode')]
+        [string] $Encoding
+    )
+    process {
+        $source = if ($PSCmdlet.ParameterSetName -eq 'Path') {
+            [PowerProc.StringExtractor]::FromFile((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath, $MinLength, 256MB)
+        }
+        elseif ($Memory) {
+            $reason = [PowerProc.ProcessGuard]::GetBlockReason($Id, 'Inspect', $null)
+            if ($reason) { Write-Error -Message "Skipped: $reason"; return }
+            [PowerProc.StringExtractor]::FromProcess($Id, $MinLength, $false, 512MB)
+        }
+        else {
+            $img = [PowerProc.ProcessInspector]::GetImagePath($Id)
+            if (-not $img) { Write-Error -Message "Cannot read the image path of process $Id."; return }
+            [PowerProc.StringExtractor]::FromFile($img, $MinLength, 256MB)
+        }
+        foreach ($s in $source) { if (-not $Encoding -or $s.Encoding -eq $Encoding) { $s } }
+    }
+}
+
+<#
+.SYNOPSIS
+    Lists the .NET assemblies loaded in a process, with app domains and dynamic (in-memory) assemblies.
+.DESCRIPTION
+    Elevated, the runtime itself reports them (CLR rundown over ETW). Otherwise, falls back to mapped
+    image files with a CLR header, which misses dynamic and in-memory assemblies.
+.EXAMPLE
+    Get-PpDotNetAssembly -Id (Get-Process pwsh).Id[0] | Where-Object IsDynamic
+#>
+function Get-PpDotNetAssembly {
+    [CmdletBinding()]
+    [OutputType([PowerProc.Tracing.DotNetAssembly])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int[]] $Id
+    )
+    process {
+        foreach ($i in $Id) {
+            try {
+                $r = $null
+                if (-not [PowerProc.Tracing.DotNetAssemblies]::IsDotNet($i, [ref]$r)) { Write-Verbose "Process $i has no .NET runtime loaded."; continue }
+                [PowerProc.Tracing.DotNetAssemblies]::Get($i, (Test-PpElevated), 5000)
+            }
+            catch { Write-Error -Message "Process ${i}: $($_.Exception.InnerException.Message ?? $_.Exception.Message)" -TargetObject $i }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Lists autostart locations (Run keys, Startup folders, services, drivers, scheduled tasks, Winlogon,
+    IFEO debuggers, AppInit DLLs), or the ones that start a given process.
+.EXAMPLE
+    Get-PpAutostart -Category 'Run key', 'Startup folder' | Where-Object Enabled
+.EXAMPLE
+    Get-PpAutostart -Id (Get-Process teams).Id
+.EXAMPLE
+    Get-PpAutostart | Where-Object { -not $_.ImageExists }   # entries pointing at missing files
+#>
+function Get-PpAutostart {
+    [CmdletBinding(DefaultParameterSetName = 'All')]
+    [OutputType([PowerProc.AutostartEntry])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Id', ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int] $Id,
+
+        [Parameter(Mandatory, ParameterSetName = 'Path')]
+        [string] $Path,
+
+        [ValidateSet('Run key', 'Startup folder', 'Service', 'Service DLL', 'Driver', 'Scheduled task', 'Winlogon', 'IFEO debugger', 'AppInit DLL')]
+        [string[]] $Category
+    )
+    process {
+        $entries = switch ($PSCmdlet.ParameterSetName) {
+            'Id' {
+                $img = [PowerProc.ProcessInspector]::GetImagePath($Id)
+                if (-not $img) { Write-Error -Message "Cannot read the image path of process $Id."; return }
+                [PowerProc.Autostart]::ForImage($img)
+            }
+            'Path' { [PowerProc.Autostart]::ForImage((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath) }
+            default { [PowerProc.Autostart]::GetAll($true, $true) }
+        }
+        foreach ($e in $entries) { if (-not $Category -or $Category -contains $e.Category) { $e } }
+    }
+}
+
+<#
+.SYNOPSIS
+    GPU utilization and memory per process (the "GPU Engine" performance counters Task Manager uses).
+.EXAMPLE
+    Get-PpGpuUsage | Sort-Object Percent -Descending | Select-Object -First 5
+#>
+function Get-PpGpuUsage {
+    [CmdletBinding()]
+    param(
+        [Alias('ProcessId', 'PID')]
+        [int[]] $Id,
+        [ValidateRange(100, 10000)]
+        [int] $SampleMilliseconds = 1000
+    )
+    $usage = [PowerProc.GpuMonitor]::Measure($SampleMilliseconds)
+    $null = Update-PpSnapshot 0
+    foreach ($u in $usage.Values) {
+        if ($Id -and $Id -notcontains $u.ProcessId) { continue }
+        [pscustomobject]@{
+            PSTypeName   = 'PowerProc.GpuUsage'
+            ProcessId    = $u.ProcessId
+            Name         = $script:Provider.Get($u.ProcessId).Name
+            Percent      = [math]::Round($u.Percent, 1)
+            Engine       = $u.Engine
+            DedicatedMB  = [math]::Round($u.DedicatedBytes / 1MB, 1)
+            SharedMB     = [math]::Round($u.SharedBytes / 1MB, 1)
+            Engines      = $u.Engines
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Looks up a process's image (or any file) on VirusTotal by its SHA-256 hash. Never uploads files.
+.DESCRIPTION
+    Opt-in and hash-only: the file never leaves the machine, only its SHA-256 does, and only when you run
+    this command. Needs a VirusTotal API key (-ApiKey or $env:VT_API_KEY; a free key allows 4
+    lookups a minute). "Unknown" means VirusTotal has never seen the file.
+.EXAMPLE
+    $env:VT_API_KEY = '...'; Get-PpProcess | Where-Object Company -notlike '*Microsoft*' | Get-PpVirusTotal
+.EXAMPLE
+    Get-PpVirusTotal -Path .\download.exe
+#>
+function Get-PpVirusTotal {
+    [CmdletBinding(DefaultParameterSetName = 'Id')]
+    param(
+        [Parameter(Mandatory, Position = 0, ParameterSetName = 'Id', ValueFromPipelineByPropertyName)]
+        [Alias('ProcessId', 'PID')]
+        [int[]] $Id,
+
+        [Parameter(Mandatory, ParameterSetName = 'Path', ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string[]] $Path,
+
+        [string] $ApiKey = $env:VT_API_KEY
+    )
+    begin {
+        if (-not $ApiKey) { throw 'Get-PpVirusTotal needs a VirusTotal API key: -ApiKey or $env:VT_API_KEY. Only file hashes are sent; files are never uploaded.' }
+        if (-not $script:VtCache) { $script:VtCache = @{} }
+    }
+    process {
+        $files = if ($PSCmdlet.ParameterSetName -eq 'Id') {
+            foreach ($i in $Id) {
+                $img = [PowerProc.ProcessInspector]::GetImagePath($i)
+                if ($img) { [pscustomobject]@{ Id = $i; Path = $img } } else { Write-Error -Message "Cannot read the image path of process $i." -TargetObject $i }
+            }
+        }
+        else { foreach ($p in $Path) { [pscustomobject]@{ Id = $null; Path = (Resolve-Path -LiteralPath $p -ErrorAction Stop).ProviderPath } } }
+        foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if (-not $script:VtCache.ContainsKey($hash)) {
+                $r = [ordered]@{ Status = 'Unknown'; Malicious = $null; Suspicious = $null; Harmless = $null; Undetected = $null; Engines = $null; LastAnalysis = $null; Name = $null }
+                try {
+                    $resp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/$hash" -Headers @{ 'x-apikey' = $ApiKey } -TimeoutSec 30 -ErrorAction Stop
+                    $a = $resp.data.attributes
+                    $s = $a.last_analysis_stats
+                    $r.Malicious = $s.malicious; $r.Suspicious = $s.suspicious; $r.Harmless = $s.harmless; $r.Undetected = $s.undetected
+                    $r.Engines = $s.malicious + $s.suspicious + $s.harmless + $s.undetected
+                    $r.Status = if ($s.malicious -gt 0) { 'Malicious' } elseif ($s.suspicious -gt 0) { 'Suspicious' } else { 'Clean' }
+                    if ($a.last_analysis_date) { $r.LastAnalysis = [DateTimeOffset]::FromUnixTimeSeconds($a.last_analysis_date).LocalDateTime }
+                    $r.Name = $a.meaningful_name
+                }
+                catch {
+                    $code = $_.Exception.Response.StatusCode.value__
+                    if ($code -eq 404) { $r.Status = 'Unknown' }
+                    elseif ($code -eq 429) { Write-Warning 'VirusTotal rate limit reached (a free key allows 4 lookups a minute).'; $r.Status = 'RateLimited' }
+                    elseif ($code -eq 401) { throw 'VirusTotal rejected the API key.' }
+                    else { Write-Error -Message "VirusTotal lookup failed for $($f.Path): $($_.Exception.Message)"; continue }
+                }
+                if ($r.Status -ne 'RateLimited') { $script:VtCache[$hash] = $r }
+            }
+            else { $r = $script:VtCache[$hash] }
+            [pscustomobject]@{
+                PSTypeName   = 'PowerProc.VirusTotalResult'
+                ProcessId    = $f.Id
+                Path         = $f.Path
+                Sha256       = $hash
+                Status       = $r.Status
+                Detections   = if ($null -ne $r.Malicious) { "$($r.Malicious + $r.Suspicious)/$($r.Engines)" } else { $null }
+                Malicious    = $r.Malicious
+                Suspicious   = $r.Suspicious
+                LastAnalysis = $r.LastAnalysis
+                Link         = "https://www.virustotal.com/gui/file/$hash"
+            }
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Controls where symbols come from for stacks and thread start addresses.
+.DESCRIPTION
+    -Download Microsoft (default) fetches PDBs only for Windows and other Microsoft images, so the
+    names of third-party modules never leave the machine. All fetches any module's PDB; None never
+    downloads. Symbol servers come from _NT_SYMBOL_PATH (srv*cache*url) when set, else the Microsoft
+    public server. PDBs are cached in the standard symbol store layout under -CachePath.
+.EXAMPLE
+    Set-PpSymbolOption -Download None
+#>
+function Set-PpSymbolOption {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Low')]
+    param(
+        [PowerProc.Symbols.SymbolDownload] $Download,
+        [string] $CachePath,
+        [string[]] $Server
+    )
+    if ($PSCmdlet.ShouldProcess('PowerProc symbol options', 'Change')) {
+        if ($PSBoundParameters.ContainsKey('Download')) { [PowerProc.Symbols.SymbolStore]::DownloadPolicy = $Download }
+        if ($CachePath) { [PowerProc.Symbols.SymbolStore]::CacheDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CachePath) }
+        if ($Server) { [PowerProc.Symbols.SymbolStore]::Servers = $Server }
+        [PowerProc.Symbols.SymbolResolver]::Reset()
+        Get-PpSymbolOption
+    }
+}
+
+function Get-PpSymbolOption {
+    [CmdletBinding()]
+    param()
+    $cache = [PowerProc.Symbols.SymbolStore]::CacheDirectory
+    $size = if (Test-Path -LiteralPath $cache) { (Get-ChildItem -LiteralPath $cache -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum } else { 0 }
+    [pscustomobject]@{
+        PSTypeName       = 'PowerProc.SymbolOption'
+        Download         = [PowerProc.Symbols.SymbolStore]::DownloadPolicy
+        Servers          = [PowerProc.Symbols.SymbolStore]::Servers
+        CachePath        = $cache
+        CacheSizeMB      = [math]::Round($size / 1MB, 1)
+        PendingDownloads = [PowerProc.Symbols.SymbolStore]::PendingDownloads
+        LastError        = [PowerProc.Symbols.SymbolStore]::LastError
+    }
+}
+
+#endregion
+
 Set-Alias -Name pp -Value Show-PowerProc
 Set-Alias -Name ppps -Value Get-PpProcess
 Set-Alias -Name pptree -Value Get-PpProcessTree
@@ -1204,6 +1856,24 @@ Export-ModuleMember -Function @(
     'Get-PpProcess', 'Get-PpProcessTree', 'Get-PpThread', 'Get-PpModule', 'Get-PpHandle', 'Find-PpHandle'
     'Get-PpMemoryRegion', 'Get-PpToken', 'Get-PpConnection', 'Get-PpService', 'Get-PpSystem'
     'Stop-PpProcess', 'Stop-PpProcessMatch', 'Suspend-PpProcess', 'Resume-PpProcess', 'Set-PpProcessPriority', 'Set-PpProcessAffinity'
-    'Watch-PpActivity', 'Trace-PpCommand'
+    'Watch-PpActivity', 'Trace-PpCommand', 'Read-PpTrace'
     'Get-PpTraceSession', 'Clear-PpTraceSession', 'Get-PpEtwProvider', 'Watch-PpEtwEvent'
+    'Enable-PpBootTrace', 'Disable-PpBootTrace', 'Get-PpBootTrace'
+    'Get-PpThreadStack', 'Save-PpProcessDump', 'Close-PpHandle', 'Get-PpEnvironment', 'Get-PpJob', 'Get-PpString'
+    'Get-PpDotNetAssembly', 'Get-PpAutostart', 'Get-PpGpuUsage', 'Get-PpVirusTotal', 'Set-PpSymbolOption', 'Get-PpSymbolOption'
 ) -Alias 'pp', 'ppps', 'pptree', 'ppwatch', 'pk', 'Process-Kill'
+
+# A boot trace armed before the last reboot has been recorded: collect it and remove the AutoLogger entry.
+try {
+    $bootTrace = [PowerProc.Tracing.BootTrace]::GetStatus()
+    if ($bootTrace.HasRun) {
+        if (Test-PpElevated) {
+            $bootFile = [PowerProc.Tracing.BootTrace]::Disable()
+            Write-Host "PowerProc: the boot trace was recorded and its AutoLogger entry removed. Open it with: pp -TraceFile '$bootFile'" -ForegroundColor Yellow
+        }
+        else {
+            Write-Warning 'PowerProc: a boot trace was recorded. Run Disable-PpBootTrace in an elevated PowerShell to stop it and remove its AutoLogger entry.'
+        }
+    }
+}
+catch { Write-Verbose "Boot trace check failed: $_" }

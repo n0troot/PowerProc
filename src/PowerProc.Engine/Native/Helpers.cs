@@ -110,7 +110,13 @@ namespace PowerProc.Native
             return list.ToArray();
         }
 
-        public static string ToDosPath(string path)
+        /// <summary>The current device → drive letter map (saved with traces).</summary>
+        public static KeyValuePair<string, string>[] CurrentMap => Map;
+
+        public static string ToDosPath(string path) => ToDosPath(path, null);
+
+        /// <summary>Converts using <paramref name="map"/> (e.g. from a saved trace) instead of this machine's drives.</summary>
+        public static string ToDosPath(string path, KeyValuePair<string, string>[] map)
         {
             if (string.IsNullOrEmpty(path)) return path;
             if (path.StartsWith(@"\??\", StringComparison.Ordinal))
@@ -124,7 +130,7 @@ namespace PowerProc.Native
             if (path.StartsWith(@"\Device\Mup\", StringComparison.OrdinalIgnoreCase))
                 return @"\\" + path.Substring(12);
             if (!path.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)) return path;
-            foreach (var kv in Map)
+            foreach (var kv in map ?? Map)
             {
                 if (path.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase) &&
                     (path.Length == kv.Key.Length || path[kv.Key.Length] == '\\'))

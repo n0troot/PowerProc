@@ -90,6 +90,16 @@ namespace PowerProc.Tracing
         public IntPtr UserContext;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EVENT_HEADER_EXTENDED_DATA_ITEM
+    {
+        public ushort Reserved1;
+        public ushort ExtType;
+        public ushort Linkage;
+        public ushort DataSize;
+        public ulong DataPtr;
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     internal unsafe delegate void EventRecordCallback(EVENT_RECORD* record);
 
@@ -100,6 +110,10 @@ namespace PowerProc.Tracing
     {
         public const uint WNODE_FLAG_TRACED_GUID = 0x00020000;
         public const uint EVENT_TRACE_REAL_TIME_MODE = 0x00000100;
+        public const uint EVENT_TRACE_FILE_MODE_SEQUENTIAL = 0x00000001;
+        public const uint EVENT_ENABLE_PROPERTY_STACK_TRACE = 0x00000004;
+        public const ushort EVENT_HEADER_EXT_TYPE_STACK_TRACE32 = 5;
+        public const ushort EVENT_HEADER_EXT_TYPE_STACK_TRACE64 = 6;
         public const uint PROCESS_TRACE_MODE_REAL_TIME = 0x00000100;
         public const uint PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000;
         public const uint EVENT_TRACE_CONTROL_QUERY = 0;

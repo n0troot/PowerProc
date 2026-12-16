@@ -10,9 +10,9 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <Version>0.1.0</Version>
+    <Version>0.3.0</Version>
     <!-- Output straight into the module folder so Import-Module picks it up. -->
-    <OutputPath>..\..\module\PowerProc\bin\</OutputPath>
+    <OutputPath Condition="'$(RuntimeIdentifier)' == ''">..\..\module\PowerProc\bin\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <DebugType>embedded</DebugType>
   </PropertyGroup>

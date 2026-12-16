@@ -488,5 +488,191 @@
       </ListControl>
     </View>
 
+    <View>
+      <Name>PowerProc.Symbols.StackFrame</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Symbols.StackFrame</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>#</Label><Width>4</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Mode</Label><Width>6</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Address</Label><Width>18</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Symbol</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Index</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.IsKernel) { "$($PSStyle.Foreground.Magenta)kernel$($PSStyle.Reset)" } else { 'user' }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>"$($PSStyle.Foreground.BrightBlack)$($_.AddressHex)$($PSStyle.Reset)"</ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Symbol</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Symbols.ThreadStack</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Symbols.ThreadStack</TypeName></ViewSelectedBy>
+      <CustomControl>
+        <CustomEntries>
+          <CustomEntry>
+            <CustomItem>
+              <ExpressionBinding>
+                <ScriptBlock>
+                  $h = "$($PSStyle.Bold)$($_.ProcessName) ($($_.ProcessId)) thread $($_.ThreadId)$($PSStyle.Reset)$(if ($_.Wow64) { ' (32-bit)' })"
+                  $lines = foreach ($f in $_.Frames) { '  {0,3}  {1}' -f $f.Index, $f.Symbol }
+                  (@($h) + @($lines) + '') -join "`n"
+                </ScriptBlock>
+              </ExpressionBinding>
+            </CustomItem>
+          </CustomEntry>
+        </CustomEntries>
+      </CustomControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.EnvironmentVariable</Name>
+      <ViewSelectedBy><TypeName>PowerProc.EnvironmentVariable</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>30</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Value</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Value</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.AutostartEntry</Name>
+      <ViewSelectedBy><TypeName>PowerProc.AutostartEntry</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Category</Label><Width>15</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Name</Label><Width>30</Width></TableColumnHeader>
+          <TableColumnHeader><Label>On</Label><Width>3</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Image</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Category</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Enabled) { 'yes' } else { "$($PSStyle.Foreground.BrightBlack)no$($PSStyle.Reset)" }</ScriptBlock></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.ImagePath -and -not $_.ImageExists) { "$($PSStyle.Foreground.Yellow)$($_.ImagePath) (missing)$($PSStyle.Reset)" } else { $_.ImagePath }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.GpuUsage</Name>
+      <ViewSelectedBy><TypeName>PowerProc.GpuUsage</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Name</Label><Width>28</Width></TableColumnHeader>
+          <TableColumnHeader><Label>GPU%</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Engine</Label><Width>14</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Dedicated(MB)</Label><Width>13</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Shared(MB)</Label><Width>10</Width><Alignment>Right</Alignment></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Percent</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Engine</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>DedicatedMB</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>SharedMB</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.Tracing.DotNetAssembly</Name>
+      <ViewSelectedBy><TypeName>PowerProc.Tracing.DotNetAssembly</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Name</Label><Width>40</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Flags</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>AppDomain</Label><Width>14</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Path</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>Name</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Flags</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>AppDomain</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>if ($_.Path) { $_.Path } else { "$($PSStyle.Foreground.Yellow)(in memory)$($PSStyle.Reset)" }</ScriptBlock></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.FoundString</Name>
+      <ViewSelectedBy><TypeName>PowerProc.FoundString</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Offset</Label><Width>14</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Enc</Label><Width>7</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Text</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>OffsetHex</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Encoding</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Text</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
+    <View>
+      <Name>PowerProc.VirusTotalResult</Name>
+      <ViewSelectedBy><TypeName>PowerProc.VirusTotalResult</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>PID</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Status</Label><Width>11</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Detections</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Path</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+            <TableColumnItem><PropertyName>ProcessId</PropertyName></TableColumnItem>
+            <TableColumnItem><ScriptBlock>
+              switch ($_.Status) {
+                'Malicious' { "$($PSStyle.Foreground.BrightRed)Malicious$($PSStyle.Reset)" }
+                'Suspicious' { "$($PSStyle.Foreground.Yellow)Suspicious$($PSStyle.Reset)" }
+                'Clean' { "$($PSStyle.Foreground.Green)Clean$($PSStyle.Reset)" }
+                default { $_ }
+              }
+            </ScriptBlock></TableColumnItem>
+            <TableColumnItem><PropertyName>Detections</PropertyName></TableColumnItem>
+            <TableColumnItem><PropertyName>Path</PropertyName></TableColumnItem>
+                      </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+
   </ViewDefinitions>
 </Configuration>

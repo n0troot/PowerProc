@@ -6,7 +6,7 @@ using PowerProc.Native;
 
 namespace PowerProc
 {
-    public enum GuardAction { Terminate, Suspend, Resume, SetPriority, SetAffinity, Inspect }
+    public enum GuardAction { Terminate, Suspend, Resume, SetPriority, SetAffinity, Inspect, ThreadStack, Dump, CloseHandle }
 
     public enum ProcessPriority { Idle, BelowNormal, Normal, AboveNormal, High, Realtime }
 
@@ -56,6 +56,26 @@ namespace PowerProc
                 return IsSensitive(name) ? $"{name} is a credential store or security product; it is never inspected" : null;
             }
 
+            if (IsSensitive(name) && (action == GuardAction.ThreadStack || action == GuardAction.Dump))
+                return $"{name} is a credential store or security product; it is never inspected";
+            if (action == GuardAction.ThreadStack || action == GuardAction.Dump || action == GuardAction.CloseHandle)
+            {
+                if (pid == Environment.ProcessId)
+                    return action switch
+                    {
+                        GuardAction.ThreadStack => "threads of the current PowerShell process can't be suspended for a stack walk",
+                        GuardAction.Dump => "the current PowerShell process can't dump itself safely; dump it from another window",
+                        _ => "closing handles inside the current PowerShell process could break this session",
+                    };
+            }
+            if (action == GuardAction.Dump)
+            {
+                foreach (var ancestor in CurrentAncestors())
+                    if (ancestor == pid) return "dumping suspends the process, and this one hosts the current session";
+            }
+            if (action == GuardAction.CloseHandle && ProcessInspector.IsCritical(pid) == true)
+                return $"{name ?? "process " + pid} is marked critical; if closing a handle makes it fail, Windows bugchecks";
+
             if (name != null && CriticalNames.Contains(name) && IsSystemImage(path))
                 return $"{name} is a critical Windows process; {Verb(action)} it would crash or hang Windows";
 
@@ -85,6 +105,9 @@ namespace PowerProc
             GuardAction.Suspend => "suspending",
             GuardAction.SetPriority => "reprioritizing",
             GuardAction.SetAffinity => "changing affinity of",
+            GuardAction.ThreadStack => "suspending threads of",
+            GuardAction.Dump => "dumping",
+            GuardAction.CloseHandle => "closing handles in",
             _ => "touching",
         };
 
