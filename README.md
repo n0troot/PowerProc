@@ -1,3 +1,5 @@
+<img src="assets/icon-256.png" alt="" width="128" align="right">
+
 # PowerProc
 
 **Deep process inspection and live system activity tracing, living in the PowerShell console.**
