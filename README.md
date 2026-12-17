@@ -1,8 +1,10 @@
-<img src="assets/icon-256.png" alt="" width="128" align="right">
+<p align="center">
+  <img src="assets/logo.svg" alt="PowerProc logo" width="168">
+</p>
 
-# PowerProc
+<h1 align="center">PowerProc</h1>
 
-**Deep process inspection and live system activity tracing, living in the PowerShell console.**
+<p align="center"><b>Deep process inspection and live system activity tracing, living in the PowerShell console.</b></p>
 
 PowerProc is a PowerShell 7 module backed by a native C# engine. It uses documented Windows APIs only: no drivers, no services, no third-party dependencies. It gives you:
 

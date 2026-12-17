@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" x1="40" y1="30" x2="200" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F7DFF"/>
+      <stop offset="1" stop-color="#2440C8"/>
+    </linearGradient>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect width="256" height="256" fill="#fff"/>
+      <circle cx="188" cy="182" r="62" fill="#000"/>
+      <line x1="220" y1="214" x2="238" y2="232" stroke="#000" stroke-width="46" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <!-- leaning prompt tile, with a clean gap cut around the magnifier -->
+  <g mask="url(#cut)">
+    <polygon points="62,46 230,46 194,176 26,176" fill="url(#tile)" stroke="url(#tile)"
+             stroke-width="32" stroke-linejoin="round"/>
+    <polyline points="58,74 98,102 58,130" fill="none" stroke="#fff" stroke-width="19"
+              stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="110" y1="130" x2="134" y2="130" stroke="#fff" stroke-width="19" stroke-linecap="round"/>
+  </g>
+  <!-- magnifier: the lens shows an activity pulse -->
+  <line x1="220" y1="214" x2="238" y2="232" stroke="#FFB020" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="188" cy="182" r="42" fill="#0E1A4F"/>
+  <circle cx="188" cy="182" r="42" fill="none" stroke="#FFB020" stroke-width="14"/>
+  <polyline points="156,183 170,183 177,165 189,201 198,173 204,183 220,183" fill="none"
+            stroke="#FFB020" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
